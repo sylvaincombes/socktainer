@@ -663,6 +663,13 @@ struct ClientContainerService: ClientContainerProtocol {
         return staged.filter { !existing.contains(DockerEnvFile.normalized($0.destination)) }
     }
 
+    static func isStopped(containerId: String) async throws -> Bool {
+        let client = ReconnectingContainerClient(makeClient: { ContainerClient() })
+        return try await preStartInjectionAdmission.withSlot {
+            try await client.withClient { try await $0.get(id: containerId) }.status == .stopped
+        }
+    }
+
     /// Rebuild a never-started container on the rootfs a directory upload was written
     /// into, the same way staged files are applied: Apple Container takes a rootfs
     /// override only at create.
@@ -768,7 +775,10 @@ struct ClientContainerService: ClientContainerProtocol {
                     let stopping = await gate.isStopping(id: id)
                     let container = try await steps.lookupForStart(id: id)
                     guard container.status.isActive else {
-                        if let outcome = try await launchStopped(id: id, hexId: hexId, reason: reason, steps: steps) { return outcome }
+                        let launched = try await PendingCopyUps.shared.duringStart(containerId: id) {
+                            try await launchStopped(id: id, hexId: hexId, reason: reason, steps: steps)
+                        }
+                        if let launched { return launched }
                         foundStopped = true
                         continue
                     }
@@ -801,8 +811,8 @@ struct ClientContainerService: ClientContainerProtocol {
         }
     }
 
-    /// Launches a container found stopped, once its last run, its copy-up and the stops in progress
-    /// are done and it has a VM slot; nil if it was started outside socktainer meanwhile.
+    /// Launches a container found stopped, once its last run and the stops in progress are done
+    /// and it has a VM slot; nil if it was started outside socktainer meanwhile.
     private static func launchStopped(
         id: String, hexId: String, reason: ContainerStartReason, steps: ContainerStartSteps
     ) async throws -> ContainerStartOutcome? {
@@ -828,7 +838,7 @@ struct ClientContainerService: ClientContainerProtocol {
     static func restartSerialized(
         id: String, hexId: String, steps: ContainerStartSteps, stop: @escaping @Sendable (ContainerSnapshot) async throws -> Void
     ) async throws -> Int {
-        try await ContainerLifecycleGate.shared.serialized(id: id) {
+        try await serializedWithoutUploads(id: id) {
             // Before taking a slot: a stop in progress may be waiting for one.
             await ContainerLifecycleGate.shared.stopsFinished(id: id)
             let found = try await steps.lookupForStart(id: id)
@@ -855,6 +865,12 @@ struct ClientContainerService: ClientContainerProtocol {
                 await ContainerRestartState.shared.reset(id: id)
                 return try await launch(container, hexId: hexId, attempts: 0, stoppedRun: wasRunning || awaitedRestart, looksUpAgain: true, steps: steps)
             }
+        }
+    }
+
+    private static func serializedWithoutUploads<T: Sendable>(id: String, _ body: @Sendable () async throws -> T) async throws -> T {
+        try await ContainerLifecycleGate.shared.serialized(id: id) {
+            try await PendingCopyUps.shared.duringStart(containerId: id, body)
         }
     }
 
