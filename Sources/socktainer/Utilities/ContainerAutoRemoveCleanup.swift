@@ -36,6 +36,7 @@ enum ContainerAutoRemoveCleanup {
 
         await removeVolumes(ContainerAnonymousVolumes.names(labels: labels))
         ExtraHostsFile.remove(labels: labels)
+        await ContainerRootfs.shared.releaseReaped(containerId: cached?.nativeId ?? nativeId)
 
         if let dnsServer {
             ContainerAliasCleanup.unregisterAllAliases(
