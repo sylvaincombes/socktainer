@@ -62,19 +62,26 @@ actor PendingAttachStart {
 
     /// Parks `pipes` until the container is started. Returns nil when another attach is already
     /// waiting on the same container; Apple Container gives a container one set of stdio.
-    /// `hexId` tells the container apart from an earlier one with the same name.
-    func park(containerId: String, hexId: String, pipes: StdioPipes) -> UUID? {
-        releaseLeftover(containerId: containerId, currentHexId: hexId)
+    /// `hexId` tells the container apart from others with the same name. `leftover`: the attach of
+    /// an earlier one (`tokenOfAnotherContainer`), to end first. The caller must go on to
+    /// `limitAdoption` or `cancel`.
+    func park(containerId: String, hexId: String, pipes: StdioPipes, replacing leftover: UUID? = nil) -> UUID? {
+        if let leftover { endLeftover(containerId: containerId, token: leftover) }
         guard entries[containerId] == nil else { return nil }
         let token = UUID()
         entries[containerId] = Entry(token: token, hexId: hexId, pipes: pipes)
         log.info("[attach] parked stdio for \(containerId) until it is started")
+        return token
+    }
+
+    /// Releases the entry unless a stream adopts it in time. Called once the response is all that
+    /// is left to do, so that a slow container lookup does not count.
+    func limitAdoption(containerId: String, token: UUID) {
         let timeout = adoptionTimeoutNs
         Task {
             try? await Task.sleep(nanoseconds: timeout)
             await self.releaseIfUnadopted(containerId: containerId, token: token)
         }
-        return token
     }
 
     /// Called by the attach stream once it is running and watching its client. False when the
@@ -111,10 +118,15 @@ actor PendingAttachStart {
         }
     }
 
-    /// Ends an attach left by an earlier container with the same name, e.g. one removed with
-    /// Apple's CLI.
-    private func releaseLeftover(containerId: String, currentHexId: String) {
-        guard let entry = entries[containerId], entry.hexId != currentHexId, !entry.claimed else { return }
+    /// The token of an attach waiting under this name for another container than `hexId`: a newer
+    /// one, or an earlier one removed e.g. with Apple's CLI.
+    func tokenOfAnotherContainer(containerId: String, hexId: String) -> UUID? {
+        guard let entry = entries[containerId], entry.hexId != hexId else { return nil }
+        return entry.token
+    }
+
+    private func endLeftover(containerId: String, token: UUID) {
+        guard let entry = entries[containerId], entry.token == token, !entry.claimed else { return }
         end(containerId: containerId, entry: entry)
         log.info("[attach] \(containerId) is now another container; released the stdio parked for the earlier one")
     }
@@ -129,7 +141,9 @@ actor PendingAttachStart {
     /// not that one. A start that arrives before the attach stream has adopted its entry waits
     /// for it, so the pipes only go to a container whose output has a reader.
     func claim(containerId: String, hexId: String? = nil, parkedAs parked: UUID? = nil) async -> StdioPipes? {
-        if let hexId { releaseLeftover(containerId: containerId, currentHexId: hexId) }
+        if let hexId, let leftover = tokenOfAnotherContainer(containerId: containerId, hexId: hexId) {
+            endLeftover(containerId: containerId, token: leftover)
+        }
         guard var entry = entries[containerId], !entry.claimed else { return nil }
         if let parked, entry.token != parked { return nil }
         if !entry.adopted {
@@ -174,15 +188,15 @@ actor PendingAttachStart {
         }
     }
 
-    /// Withdraws pipes parked under `token` because their client went away. True when they were
-    /// withdrawn before `/start` claimed them, in which case the caller still owns them and must
-    /// close them; false when `/start` already took them over, or they are gone.
+    /// Withdraws pipes parked under `token` because their client or container went away. True
+    /// when they were withdrawn before `/start` claimed them, in which case the caller still owns
+    /// them and must close them; false when `/start` already took them over, or they are gone.
     func cancel(containerId: String, token: UUID) -> Bool {
         guard let entry = entries[containerId], entry.token == token, !entry.claimed else { return false }
         entries.removeValue(forKey: containerId)
         entry.waiter?.resume(throwing: WaitError.notStarted)
         entry.adoptionWaiters.forEach { $0.resume() }
-        log.info("[attach] client left before \(containerId) was started; released its stdio")
+        log.info("[attach] withdrew the attach to \(containerId) before it was started; released its stdio")
         return true
     }
 

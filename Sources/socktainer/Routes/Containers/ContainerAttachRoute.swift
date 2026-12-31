@@ -167,6 +167,7 @@ extension ContainerAttachRoute {
                 // eliminates the race condition for fast-exiting containers (#220).
                 return try await attachStoppedOutputOnly(
                     req: req,
+                    client: client,
                     hexId: id,
                     container: container,
                     query: query,
@@ -306,17 +307,48 @@ extension ContainerAttachRoute {
         )
     }
 
-    /// Parks `pipes` for the container's next start, or fails when another client is already
-    /// attached and waiting for it: a container gets one set of stdio when it boots.
-    static func parkForStart(container: ContainerSnapshot, pipes: StdioPipes) async throws -> UUID {
-        guard
-            let token = await PendingAttachStart.shared.park(
-                containerId: container.id, hexId: DockerContainerID.hexId(for: container), pipes: pipes)
-        else {
+    /// Parks `pipes` for the container's next start. Fails, and closes them, when another client
+    /// is already attached and waiting for it (a container gets one set of stdio when it boots),
+    /// or when the container was removed since `container` was looked up.
+    static func parkForStart(
+        container: ContainerSnapshot, pipes: StdioPipes, client: ClientContainerProtocol, registry: PendingAttachStart = .shared
+    ) async throws -> UUID {
+        let hexId = DockerContainerID.hexId(for: container)
+        let token: UUID
+        do {
+            token = try await parkUnlessTaken(container: container, hexId: hexId, pipes: pipes, client: client, registry: registry)
+        } catch {
             pipes.closeAll()
+            throw error
+        }
+        do {
+            // Once parked: a removal from here on finds the attach and ends it.
+            try await requireExists(container, hexId: hexId, client: client)
+        } catch {
+            if await registry.cancel(containerId: container.id, token: token) { pipes.closeAll() }
+            throw error
+        }
+        await registry.limitAdoption(containerId: container.id, token: token)
+        return token
+    }
+
+    private static func parkUnlessTaken(
+        container: ContainerSnapshot, hexId: String, pipes: StdioPipes, client: ClientContainerProtocol, registry: PendingAttachStart
+    ) async throws -> UUID {
+        let other = await registry.tokenOfAnotherContainer(containerId: container.id, hexId: hexId)
+        // If this container still has the name now, the other one had it before.
+        if other != nil { try await requireExists(container, hexId: hexId, client: client) }
+        guard let token = await registry.park(containerId: container.id, hexId: hexId, pipes: pipes, replacing: other) else {
+            try await requireExists(container, hexId: hexId, client: client)
             throw Abort(.conflict, reason: "Container \(container.id) already has a client attached and waiting for it to start")
         }
         return token
+    }
+
+    private static func requireExists(_ container: ContainerSnapshot, hexId: String, client: ClientContainerProtocol) async throws {
+        guard try await client.getContainer(hexId: hexId, nativeId: container.id) != nil else {
+            throw Abort(.notFound, reason: "No such container: \(container.id)")
+        }
     }
 
     /// Returns once a write to `writer` fails, which is how a streaming body learns that its
@@ -342,6 +374,7 @@ extension ContainerAttachRoute {
     // Uses pipes instead of log-file polling to eliminate the race for fast-exiting containers.
     private static func attachStoppedOutputOnly(
         req: Request,
+        client: ClientContainerProtocol,
         hexId: String,
         container: ContainerSnapshot,
         query: ContainerAttachQuery,
@@ -372,7 +405,7 @@ extension ContainerAttachRoute {
 
         // Docker holds the stream open until the container is started; `POST /start` boots it
         // with these pipes (PendingAttachStart).
-        let token = try await parkForStart(container: container, pipes: pipes)
+        let token = try await parkForStart(container: container, pipes: pipes, client: client)
 
         await broadcastAttach(
             container: container,
@@ -471,7 +504,7 @@ extension ContainerAttachRoute {
         let upgradeHeader = req.headers.first(name: "Upgrade")?.lowercased()
         let shouldUpgrade = connectionHeader?.contains("upgrade") == true && upgradeHeader == "tcp"
 
-        guard let currentContainer = try await client.getContainer(id: container.id) else {
+        guard let currentContainer = try await client.getContainer(hexId: DockerContainerID.hexId(for: container), nativeId: container.id) else {
             // Docker phrasing ("No such container: <id>") is load-bearing — see the
             // matching comment in ContainerInspectRoute.
             throw Abort(.notFound, reason: "No such container: \(container.id)")
@@ -521,7 +554,7 @@ extension ContainerAttachRoute {
 
         // Docker holds the stream open until the container is started; `POST /start` boots it
         // with these pipes (PendingAttachStart).
-        let token = try await parkForStart(container: container, pipes: pipes)
+        let token = try await parkForStart(container: container, pipes: pipes, client: client)
 
         let broadcaster = req.application.storage[EventBroadcasterKey.self]
         await broadcastAttach(

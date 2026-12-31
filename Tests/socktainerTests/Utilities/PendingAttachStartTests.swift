@@ -112,7 +112,8 @@ struct PendingAttachStartTests {
     func unadoptedEntryReleased() async throws {
         let registry = PendingAttachStart(adoptionTimeoutNs: 50_000_000)
         let pipes = try makePipes()
-        _ = try #require(await registry.park(containerId: "c1", hexId: "c1-hex", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: "c1-hex", pipes: pipes))
+        await registry.limitAdoption(containerId: "c1", token: token)
 
         try await Task.sleep(nanoseconds: 200_000_000)
 
@@ -140,7 +141,8 @@ struct PendingAttachStartTests {
     func claimGivesUpWhenUnadopted() async throws {
         let registry = PendingAttachStart(adoptionTimeoutNs: 50_000_000)
         let pipes = try makePipes()
-        _ = try #require(await registry.park(containerId: "c1", hexId: "c1-hex", pipes: pipes))
+        let token = try #require(await registry.park(containerId: "c1", hexId: "c1-hex", pipes: pipes))
+        await registry.limitAdoption(containerId: "c1", token: token)
 
         #expect(await registry.claim(containerId: "c1") == nil)
     }
@@ -151,6 +153,7 @@ struct PendingAttachStartTests {
         let pipes = try makePipes()
         defer { pipes.closeAll() }
         let token = try #require(await registry.park(containerId: "c1", hexId: "c1-hex", pipes: pipes))
+        await registry.limitAdoption(containerId: "c1", token: token)
         #expect(await registry.adopt(containerId: "c1", token: token))
 
         try await Task.sleep(nanoseconds: 200_000_000)
@@ -245,7 +248,7 @@ struct PendingAttachStartTests {
         await #expect(throws: StubError.self) { try await registry.waitForStart(containerId: "c1", token: token) }
     }
 
-    @Test("an attach to a new container replaces one left by a removed container of the same name")
+    @Test("an attach replaces one waiting for another container of the same name only when told to")
     func parkReplacesRemovedContainersAttach() async throws {
         let registry = PendingAttachStart()
         let (old, new) = (try makePipes(), try makePipes())
@@ -256,7 +259,12 @@ struct PendingAttachStartTests {
         let oldToken = try #require(await registry.park(containerId: "c1", hexId: "old-hex", pipes: old))
         #expect(await registry.adopt(containerId: "c1", token: oldToken))
 
-        let newToken = try #require(await registry.park(containerId: "c1", hexId: "new-hex", pipes: new))
+        #expect(await registry.park(containerId: "c1", hexId: "new-hex", pipes: new) == nil)
+        #expect(await registry.tokenOfAnotherContainer(containerId: "c1", hexId: "old-hex") == nil)
+        let leftover = try #require(await registry.tokenOfAnotherContainer(containerId: "c1", hexId: "new-hex"))
+        #expect(leftover == oldToken)
+
+        let newToken = try #require(await registry.park(containerId: "c1", hexId: "new-hex", pipes: new, replacing: leftover))
 
         #expect(await registry.adopt(containerId: "c1", token: newToken))
         await #expect(throws: PendingAttachStart.WaitError.self) {
