@@ -158,9 +158,20 @@ struct ContainerRootfs: Sendable {
         }
     }
 
+    /// Nil when the records cannot be listed: every container's files would look orphaned.
+    private func recordedContainers() -> [String]? {
+        do {
+            return try FileManager.default.contentsOfDirectory(atPath: bundlesDirectory.path)
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
+        } catch {
+            return nil
+        }
+    }
+
     /// Nil as soon as one record is not understood: its owned file would look orphaned.
     private func referencedOwnedFiles() -> Set<URL>? {
-        let recordedContainers = (try? FileManager.default.contentsOfDirectory(atPath: bundlesDirectory.path)) ?? []
+        guard let recordedContainers = recordedContainers() else { return nil }
         var referenced = Set<URL>()
         for containerId in recordedContainers {
             guard let record = understoodRecord(containerId: containerId) else { return nil }

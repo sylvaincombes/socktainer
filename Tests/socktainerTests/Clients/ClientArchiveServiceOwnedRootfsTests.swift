@@ -360,6 +360,23 @@ struct ClientArchiveServiceOwnedRootfsTests {
     @Test("export of a never-started container reads its owned rootfs")
     func exportReadsOwnedRootfs() async throws {
         let fixture = OwnedRootfsFixture()
+    @Test("a path that cannot be read is an error, not a path without a symlink")
+    func unreadableSymlinkIsAnError() throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs(links: ["/var/run": "/run"])
+        let rootfs = fixture.service.getRootfsPath(containerId: container.id)
+        let symlinks = RootfsSymlinks(rootfs: rootfs, reader: try EXT4.EXT4Reader(blockDevice: FilePath(rootfs.path)))
+        #expect(try symlinks.target(of: "/var/run") == "/run")
+        #expect(try symlinks.target(of: "/var/lib") == nil)
+        #expect(try symlinks.target(of: "/etc/passwd/backup") == nil)
+
+        try FileHandle(forWritingTo: rootfs).truncate(atOffset: 0)
+
+        #expect(throws: (any Error).self) { try symlinks.target(of: "/var/run") }
+        #expect(throws: (any Error).self) { try symlinks.resolve("/var/run/orders") }
+    }
+
         defer { fixture.cleanUp() }
         try fixture.writeOwnedRootfs(containerId: "web", files: ["/app/config.yml": "owned\n"])
 

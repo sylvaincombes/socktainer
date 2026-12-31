@@ -42,14 +42,21 @@ struct RootfsSymlinks {
 
     /// The target of the symlink at `path`; nil when there is no symlink there.
     func target(of path: String) throws -> String? {
-        guard let inode = try? reader.stat(FilePath(path), followSymlinks: false).inode, inode.isSymlink else {
-            return nil
-        }
+        guard let inode = try inode(at: path), inode.isSymlink else { return nil }
         let bytes = inode.size < Self.inodeCapacity ? inode.blockBytes.prefix(Int(inode.size)) : try blockContents(of: inode)
         guard let target = String(bytes: bytes, encoding: .utf8), !target.isEmpty, !target.contains("\0") else {
             throw ClientArchiveError.operationFailed(message: "cannot read the target of the symlink \(path)")
         }
         return target
+    }
+
+    /// Nil when nothing is there; a rootfs that cannot be read is an error.
+    private func inode(at path: String) throws -> EXT4.Inode? {
+        do {
+            return try reader.stat(FilePath(path), followSymlinks: false).inode
+        } catch EXT4.PathIOError.notFound, EXT4.PathIOError.notADirectory {
+            return nil
+        }
     }
 
     /// ext4 stores a shorter target in the inode itself, and a longer one in a single block.

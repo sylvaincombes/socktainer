@@ -248,16 +248,16 @@ struct ContainerRestartPolicyPostStartTests {
         let nativeId = "restart-overtaken-\(overtaken)-ctr"
         let mock = RestartMock(
             snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.94", network: "myapp_default", restartPolicyName: "always"))
-        try await startWithDNS(mock, nativeId: nativeId, dnsServer: SocktainerDNSServer())
-
         await mock.setDuringStart {
             await Self.beginNewerRunPendingRestart(nativeId: nativeId)
             throw overtaken.error(id: nativeId)
         }
-        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
-        try #require(try await pollUntil(timeoutSeconds: 5) { await mock.startCallCount() == 2 })
-        try await Task.sleep(for: .milliseconds(300))
 
+        let observer = await observeExitOfCurrentRun(nativeId: nativeId, client: mock)
+        await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
+        await observer.value
+
+        #expect(await mock.startCallCount() == 1)
         #expect(await ContainerRestartState.shared.isPendingRestart(id: nativeId))
 
         await ContainerRestartState.shared.reset(id: nativeId)
@@ -285,21 +285,31 @@ struct ContainerRestartPolicyPostStartTests {
         let nativeId = "restart-overtaken-backoff-ctr"
         let mock = RestartMock(
             snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.95", network: "myapp_default", restartPolicyName: "always"))
-        try await startWithDNS(mock, nativeId: nativeId, dnsServer: SocktainerDNSServer())
         for _ in 0..<3 {
             _ = await ContainerRestartState.shared.nextBackoffDelayNanoseconds(id: nativeId, ranAtLeast10Seconds: false)
         }
 
+        let observer = await observeExitOfCurrentRun(nativeId: nativeId, client: mock)
         await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
         try #require(try await pollUntil(timeoutSeconds: 3) { await ContainerRestartState.shared.isPendingRestart(id: nativeId) })
         await Self.beginNewerRunPendingRestart(nativeId: nativeId)
-        try await Task.sleep(for: .milliseconds(1500))
+        await observer.value
 
-        #expect(await mock.startCallCount() == 1)
+        #expect(await mock.startCallCount() == 0)
         #expect(await ContainerRestartState.shared.isPendingRestart(id: nativeId))
 
         await ContainerRestartState.shared.reset(id: nativeId)
         await ContainerExitCodeStore.shared.remove(id: nativeId)
+    }
+
+    private func observeExitOfCurrentRun(nativeId: String, client: RestartMock) async -> Task<Void, Never> {
+        let generation = await ContainerRestartState.shared.currentGeneration(id: nativeId)
+        let run = await DieEventOwnership.shared.beginRun(id: nativeId)
+        await DieEventOwnership.shared.reserveForStart(id: nativeId, epoch: run, generation: generation)
+        return ContainerStartRoute.observeExit(
+            nativeId: nativeId, eventId: nativeId, image: "alpine:3.20", name: nativeId, labels: [:], broadcaster: EventBroadcaster(),
+            dnsServer: nil, healthManager: nil, restartPolicy: RestartPolicy(Name: "always", MaximumRetryCount: nil), client: client,
+            logger: Logger(label: "test"), generation: generation, runEpoch: run)
     }
 
     private static func beginNewerRunPendingRestart(nativeId: String) async {

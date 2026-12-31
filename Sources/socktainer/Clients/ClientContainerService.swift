@@ -1190,6 +1190,8 @@ struct ClientContainerService: ClientContainerProtocol {
             }
 
             // Keep the Docker id: clients hold it across the rename (Compose starts by it).
+            // Read before the delete, which can take the creation time it is derived from.
+            let hexId = DockerContainerID.hexId(for: container)
             let original = Self.pinningCreation(container)
             var configuration = original
             configuration.id = newId
@@ -1210,7 +1212,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 throw error
             }
             do {
-                try await Self.create(hexId: DockerContainerID.hexId(for: container)) {
+                try await Self.create(hexId: hexId) {
                     try await self.containerClient.withClient {
                         try await $0.create(configuration: renamed, options: options, kernel: kernel)
                     }

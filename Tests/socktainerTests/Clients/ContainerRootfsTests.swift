@@ -350,6 +350,22 @@ struct ContainerRootfsTests {
         #expect(FileManager.default.fileExists(atPath: owned.source))
     }
 
+    @Test("container records that cannot be listed make the sweep delete nothing")
+    func unlistableRecordsStopSweep() async throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let owned = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        try fixture.recordCreate(containerId: "web", override: owned)
+        let records = fixture.appSupport.appendingPathComponent("containers").path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: records)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: records) }
+
+        #expect(fixture.rootfs.sweep().isEmpty)
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retries: 0)
+        #expect(FileManager.default.fileExists(atPath: owned.source))
+    }
+
     @Test("a record whose create options moved elsewhere makes the sweep delete nothing")
     func recordWithoutOptionsStopsSweep() throws {
         let fixture = RootfsFixture()

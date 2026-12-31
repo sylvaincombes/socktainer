@@ -208,6 +208,7 @@ extension ContainerStartRoute {
     /// Awaits the container's init process exit, fires the "die" event, and — unless it was
     /// created with `--rm` — honors `HostConfig.RestartPolicy` by restarting it and re-arming
     /// this observer for the next lifecycle. Runs as a detached background task.
+    @discardableResult
     static func observeExit(
         nativeId: String,
         eventId: String,
@@ -224,7 +225,7 @@ extension ContainerStartRoute {
         /// Run this observer watches, from `DieEventOwnership`. A `die` is claimed per run, so a
         /// restart's observer must carry the new run's epoch to be able to report its exit.
         runEpoch: Int
-    ) {
+    ) -> Task<Void, Never> {
         Task.detached {
             let startedAt = Date()
 
