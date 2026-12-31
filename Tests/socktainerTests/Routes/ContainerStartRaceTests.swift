@@ -143,6 +143,17 @@ struct ContainerStartAlreadyRunningTests {
         let client = StaticSnapshotClientMock(snapshot: try snapshot(id), startError: error, goneAfterFailedStart: gone)
         try await start(client, id, expect: status)
     }
+
+    @Test("a start is 404 when its container was replaced under the same name")
+    func replacedWhileStarting() async throws {
+        let id = "replaced-while-starting"
+        let replacement = try makeContainerSnapshot(
+            nativeId: id, ip: "192.168.65.92", network: "default", labels: [DockerContainerID.idSeedLabel: "replacement"])
+        let client = StaticSnapshotClientMock(
+            snapshot: try snapshot(id), startError: ClientContainerError.notFound(id: id), replacementAfterFailedStart: replacement)
+        try await start(client, id, expect: .notFound)
+        #expect(await client.deleted.isEmpty)
+    }
 }
 
 /// Apple Container 1.8.0's `ContainersService` for one container: `bootstrap` of a booted

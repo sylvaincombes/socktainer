@@ -98,7 +98,7 @@ extension ContainerStartRoute {
                 // Something is missing: the container (removed since the lookup above, or
                 // lost by a failed pre-start rebuild), or something it needs, such as its
                 // network or the default kernel. Checked before an AutoRemove cleanup.
-                let gone = ContainerStartRoute.isNotFound(error) ? await ContainerStartRoute.lookup(container.id, client: client) == .gone : false
+                let gone = ContainerStartRoute.isNotFound(error) ? await ContainerStartRoute.lookup(container.id, hexId: eventId, client: client) == .gone : false
                 if let codeGeneration {
                     await ContainerStartRoute.handleFailedStart(
                         container: container, codeGeneration: codeGeneration, client: client, req: req)
@@ -583,12 +583,14 @@ extension ContainerStartRoute {
             broadcaster: req.application.storage[EventBroadcasterKey.self])
     }
 
-    /// `present` also when the lookup failed for another reason.
+    /// `present` also when the lookup failed for another reason. Given `hexId`, a container
+    /// that took the name since counts as `gone`.
     enum Presence { case present, gone }
 
-    static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
+    static func lookup(_ id: String, hexId: String? = nil, client: ClientContainerProtocol) async -> Presence {
         do {
-            return try await client.getContainer(id: id) == nil ? .gone : .present
+            guard let container = try await client.getContainer(id: id) else { return .gone }
+            return hexId == nil || DockerContainerID.hexId(for: container) == hexId ? .present : .gone
         } catch ClientContainerError.notFound {
             return .gone
         } catch {

@@ -8,8 +8,8 @@ import ContainerResource
 /// - `getContainer`, which runs `onGet` first, which may throw, and reports `.stopping` for
 ///   the first `stoppingGets` calls;
 /// - `start`, which runs `onStart`, throws `startError` (dropping the snapshot first if
-///   `goneAfterFailedStart`), or clears any stale exit code so a test's own
-///   `ContainerExitCodeStore.shared.set(...)` starts fresh;
+///   `goneAfterFailedStart`, or changing it to `replacementAfterFailedStart`), or clears any
+///   stale exit code so a test's own `ContainerExitCodeStore.shared.set(...)` starts fresh;
 /// - `startRun`, which returns `startOutcome`, without starting, if set;
 /// - `restart`, which throws `restartError`;
 /// - `delete`, which throws `deleteError`, or `notFound` for another container's id, or records the native id;
@@ -23,6 +23,7 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
     private let onGet: (@Sendable () async throws -> Void)?
     private var stoppingGets: Int
     private let goneAfterFailedStart: Bool
+    private let replacementAfterFailedStart: ContainerSnapshot?
     private let startOutcome: ContainerStartOutcome?
     private let onStart: (@Sendable (String) async -> Void)?
     private(set) var deleted: [String] = []
@@ -31,7 +32,8 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
         snapshot: ContainerSnapshot?, startError: (any Error)? = nil, restartError: (any Error)? = nil,
         deleteError: (any Error)? = nil, waitError: (any Error)? = nil,
         onGet: (@Sendable () async throws -> Void)? = nil, stoppingGets: Int = 0,
-        goneAfterFailedStart: Bool = false, startOutcome: ContainerStartOutcome? = nil,
+        goneAfterFailedStart: Bool = false, replacementAfterFailedStart: ContainerSnapshot? = nil,
+        startOutcome: ContainerStartOutcome? = nil,
         onStart: (@Sendable (String) async -> Void)? = nil
     ) {
         self.snapshot = snapshot
@@ -42,6 +44,7 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
         self.onGet = onGet
         self.stoppingGets = stoppingGets
         self.goneAfterFailedStart = goneAfterFailedStart
+        self.replacementAfterFailedStart = replacementAfterFailedStart
         self.startOutcome = startOutcome
         self.onStart = onStart
     }
@@ -60,6 +63,7 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
         await onStart?(id)
         if let startError {
             if goneAfterFailedStart { snapshot = nil }
+            if let replacementAfterFailedStart { snapshot = replacementAfterFailedStart }
             throw startError
         }
         await ContainerExitCodeStore.shared.remove(id: id)
