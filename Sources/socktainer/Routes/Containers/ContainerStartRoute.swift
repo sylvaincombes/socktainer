@@ -383,13 +383,12 @@ extension ContainerStartRoute {
                 return
             }
 
-            await ContainerRestartState.shared.markPendingRestart(id: nativeId)
+            await ContainerRestartState.shared.markPendingRestart(id: nativeId, unlessStartedSince: generation)
             let backoffDelay = await ContainerRestartState.shared.nextBackoffDelayNanoseconds(
                 id: nativeId, ranAtLeast10Seconds: executionDuration >= 10)
             try? await Task.sleep(nanoseconds: backoffDelay)
 
             guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else {
-                await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.info("restart-policy: aborting stale restart for \(nativeId) — a newer lifecycle has taken over")
                 return
             }
@@ -404,7 +403,7 @@ extension ContainerStartRoute {
                         hasBeenManuallyStopped: explicitlyStopped || stoppedDuringBackoff)
                 } ?? false
             guard stillWantsRestart else {
-                await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+                await ContainerRestartState.shared.clearPendingRestart(id: nativeId, unlessStartedSince: generation)
                 logger.info("restart-policy: aborting restart for \(nativeId) — policy or stop state changed during backoff")
                 // It stays stopped after all, so its DNS goes as on any other exit (#579).
                 await unregisterDNS(ifCurrent: generation, nativeId: nativeId, labels: labels, dnsServer: dnsServer)
@@ -426,7 +425,7 @@ extension ContainerStartRoute {
                     }
                 }
                 guard case .started(let started)? = outcome else {
-                    await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+                    await ContainerRestartState.shared.clearPendingRestart(id: nativeId, unlessStartedSince: generation)
                     logger.info("restart-policy: not restarting \(nativeId) — \(outcome.map { "\($0)" } ?? "")")
                     // An explicit stop leaves it stopped, without DNS as on any other exit (#579).
                     if outcome == .superseded {
@@ -441,7 +440,7 @@ extension ContainerStartRoute {
                 restartedEpoch = await DieEventOwnership.shared.beginRestartedRun(id: nativeId)
             } catch {
                 let (error, codeGeneration) = ClientContainerError.unwrappingFailedStart(error)
-                await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+                await ContainerRestartState.shared.clearPendingRestart(id: nativeId, unlessStartedSince: generation)
                 logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(nextAttemptNumber)): \(error)")
                 // Its exit was reported above; staying stopped, it keeps no DNS aliases. A newer
                 // lifecycle (a manual start) that took over keeps them, which may be why this
@@ -456,7 +455,7 @@ extension ContainerStartRoute {
                 }
                 return
             }
-            await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+            await ContainerRestartState.shared.clearPendingRestart(id: nativeId, unlessStartedSince: restartedGeneration)
 
             let restartedSnapshot = await ContainerStartRoute.performPostStartSetup(
                 nativeId: nativeId, hexId: eventId, client: client, dnsServer: dnsServer, healthManager: healthManager, logger: logger

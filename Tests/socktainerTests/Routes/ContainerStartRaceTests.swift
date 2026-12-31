@@ -90,8 +90,8 @@ struct ContainerStartAlreadyRunningTests {
     @Test("a manual start during a restart backoff supersedes the restart")
     func manualStartDuringBackoff() async throws {
         let id = "manual-start-during-backoff"
-        await ContainerRestartState.shared.markPendingRestart(id: id)
         let generation = await ContainerRestartState.shared.currentGeneration(id: id)
+        await ContainerRestartState.shared.markPendingRestart(id: id, unlessStartedSince: generation)
         try await start(StaticSnapshotClientMock(snapshot: snapshot(id)), id, expect: .noContent)
         #expect(await !ContainerRestartState.shared.isPendingRestart(id: id))
         #expect(await !ContainerRestartState.shared.isCurrent(id: id, generation: generation))
@@ -611,7 +611,7 @@ struct ContainerLifecycleTests {
     func failedRestart(running: Bool, pending: Bool) async throws {
         let id = "gate-restart-fails-\(running)-\(pending)"
         let container = try FakeAppleContainer(id, status: running ? .running : .stopped)
-        if pending { await restarts.markPendingRestart(id: id) }
+        if pending { await restarts.markPendingRestart(id: id, unlessStartedSince: restarts.currentGeneration(id: id)) }
         do {
             _ = try await ClientContainerService.restartSerialized(
                 id: id, hexId: "\(id)-hex", steps: container.steps(startError: Refused())

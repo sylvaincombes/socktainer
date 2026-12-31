@@ -695,19 +695,19 @@ struct ClientContainerService: ClientContainerProtocol {
                 throw ClientArchiveError.startedDuringCopy(containerId: container.id)
             }
             let configuration = pinningCreation(current)
+            let recreate = { (options: ContainerCreateOptions) in
+                try await create(hexId: hexId) {
+                    try await client.withClient { try await $0.create(configuration: configuration, options: options, kernel: kernel) }
+                } lookup: {
+                    try await client.withClient { try await $0.get(id: container.id) }
+                }
+            }
             try await client.withClient { try await $0.delete(id: container.id, force: true) }
             do {
-                try await client.withClient {
-                    try await $0.create(
-                        configuration: configuration,
-                        options: ContainerCreateOptions(autoRemove: recorded.autoRemove, rootFsOverride: rootfs),
-                        kernel: kernel)
-                }
+                try await recreate(ContainerCreateOptions(autoRemove: recorded.autoRemove, rootFsOverride: rootfs))
             } catch {
                 do {
-                    try await client.withClient {
-                        try await $0.create(configuration: configuration, options: recorded, kernel: kernel)
-                    }
+                    try await recreate(recorded)
                 } catch {
                     throw ClientContainerError.notFound(id: container.id)
                 }
