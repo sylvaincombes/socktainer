@@ -191,6 +191,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private let adoptOwnedRootfs: @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void
     private let currentContainer: @Sendable (String) async throws -> ContainerSnapshot
     private let rootfsWrites = RootfsWriteAdmission()
+    private let rootfsExecutor: any TaskExecutor
 
     private static let log = Logger(label: "socktainer.archive")
 
@@ -216,6 +217,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     Docker ID, on the rootfs a directory upload was written into. Injectable so tests
     ///     need no apiserver.
     ///   - currentContainer: the container holding a native id right now.
+    ///   - rootfsExecutor: where a rootfs is rebuilt, which blocks on the disk for seconds.
     init(
         appSupportPath: URL,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
@@ -227,7 +229,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
         },
         preStartInjections: PreStartInjectionStore = .shared,
         adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void = ClientContainerService.adoptOwnedRootfs,
-        currentContainer: @escaping @Sendable (String) async throws -> ContainerSnapshot = ClientContainerService.currentContainer
+        currentContainer: @escaping @Sendable (String) async throws -> ContainerSnapshot = ClientContainerService.currentContainer,
+        rootfsExecutor: any TaskExecutor = BlockingDiskExecutor.shared
     ) {
         self.appSupportPath = appSupportPath
         self.flushTimeout = flushTimeout
@@ -238,6 +241,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         self.preStartInjections = preStartInjections
         self.adoptOwnedRootfs = adoptOwnedRootfs
         self.currentContainer = currentContainer
+        self.rootfsExecutor = rootfsExecutor
     }
 
     func getRootfsPath(containerId: String) -> URL {
@@ -439,7 +443,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             throw ClientArchiveError.pathNotFound(path: normalizedPath)
         }
 
-        let (_, inode) = try reader.stat(FilePath(normalizedPath))
+        let (_, inode) = try reader.stat(FilePath(normalizedPath), followSymlinks: false)
         return PathStat(
             name: (normalizedPath as NSString).lastPathComponent,
             size: inode.size,
@@ -704,8 +708,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
             throw ClientArchiveError.rootfsNotFound(id: container.id)
         }
 
-        try await writeArchive(
-            of: container, intoRootfs: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
+        try await rebuildRootfs(
+            of: container, at: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
             noOverwriteDirNonDir: noOverwriteDirNonDir)
     }
 
@@ -721,10 +725,20 @@ struct ClientArchiveService: ClientArchiveProtocol {
         try await rootfs.withProvisionedRootfs(
             hexId: hexId, cloning: imageSnapshot, readOnly: container.configuration.readOnly
         ) { owned in
-            try await writeArchive(
-                of: container, intoRootfs: URL(fileURLWithPath: owned.source), destinationPath: destinationPath, tarPath: tarPath,
+            try await rebuildRootfs(
+                of: container, at: URL(fileURLWithPath: owned.source), destinationPath: destinationPath, tarPath: tarPath,
                 noOverwriteDirNonDir: noOverwriteDirNonDir)
             try await adoptOwnedRootfs(container, hexId, owned)
+        }
+    }
+
+    private func rebuildRootfs(
+        of container: ContainerSnapshot, at rootfsPath: URL, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
+    ) async throws {
+        try await withTaskExecutorPreference(rootfsExecutor) {
+            try await writeArchive(
+                of: container, intoRootfs: rootfsPath, destinationPath: destinationPath, tarPath: tarPath,
+                noOverwriteDirNonDir: noOverwriteDirNonDir)
         }
     }
 
@@ -1027,7 +1041,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
                 kind = .symlink(target: target)
             default:
                 throw ClientArchiveError.operationFailed(
-                    message: "unsupported archive entry type for copy into a running container: \(relativePath)")
+                    message: "unsupported archive entry type: \(relativePath)")
             }
             plan.append(
                 .init(

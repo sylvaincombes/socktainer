@@ -294,6 +294,33 @@ struct ContainerRestartStateTests {
         #expect(await state.isPendingRestart(id: "orders"))
     }
 
+    @Test("a restarted run is no longer pending, though a restart that then failed was stopping it")
+    func pendingRestartEndsWhileSuspended() async {
+        let state = ContainerRestartState()
+        await state.markPendingRestart(id: "orders", unlessStartedSince: state.currentGeneration(id: "orders"))
+        let restartedRun = await state.newRun(id: "orders")
+
+        await state.suspendRun(id: "orders")
+        await state.clearPendingRestart(id: "orders", unlessStartedSince: restartedRun)
+        await state.resumeRun(id: "orders")
+
+        #expect(!(await state.isPendingRestart(id: "orders")))
+    }
+
+    @Test("a run stopped by a restart does not clear the pending restart of the run after it")
+    func suspendedRunLeavesTheNextRunsPendingRestartAlone() async {
+        let state = ContainerRestartState()
+        let stoppedRun = await state.newRun(id: "orders")
+        await state.suspendRun(id: "orders")
+        await state.reset(id: "orders")
+        let nextRun = await state.newRun(id: "orders")
+        await state.markPendingRestart(id: "orders", unlessStartedSince: nextRun)
+
+        await state.clearPendingRestart(id: "orders", unlessStartedSince: stoppedRun)
+
+        #expect(await state.isPendingRestart(id: "orders"))
+    }
+
     @Test("count reports the current attempt tally without mutating it")
     func countReportsWithoutMutating() async {
         let state = ContainerRestartState()

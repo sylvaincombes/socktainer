@@ -28,8 +28,18 @@ struct ClientContainerServiceRebuildTests {
             try ClientContainerService.requireStillStopped(
                 ContainerSnapshot(configuration: target.configuration, status: .stopped, networks: []), hexId: hexId)
         }
-        #expect(throws: ClientArchiveError.self) { try ClientContainerService.requireStillStopped(replacement, hexId: hexId) }
-        #expect(throws: ClientArchiveError.self) { try ClientContainerService.requireStillStopped(started, hexId: hexId) }
+        #expect {
+            try ClientContainerService.requireStillStopped(replacement, hexId: hexId)
+        } throws: { error in
+            guard case ClientArchiveError.containerNotFound = error else { return false }
+            return true
+        }
+        #expect {
+            try ClientContainerService.requireStillStopped(started, hexId: hexId)
+        } throws: { error in
+            guard case ClientArchiveError.operationFailed = error else { return false }
+            return true
+        }
     }
 
     @Test("a create whose reply was lost counts as done, so no second container gets the same rootfs")

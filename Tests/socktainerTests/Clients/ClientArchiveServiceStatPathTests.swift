@@ -39,6 +39,20 @@ struct ClientArchiveServiceStatPathTests {
         #expect(stat.mode == viaArchive.mode)
     }
 
+    @Test("a symlink reports itself, not the directory it points to, as moby's lstat does")
+    func symlinkReportsItself() async throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs(files: ["/run/app.pid": "1\n"], links: ["/var-run": "run"])
+
+        let stat = try await fixture.service.statPath(container: container, path: "/var-run")
+        let (_, viaArchive) = try await fixture.service.getArchive(container: container, path: "/var-run")
+
+        #expect(stat.linkTarget == "run")
+        #expect(stat.mode == viaArchive.mode)
+        #expect(stat.size == viaArchive.size)
+    }
+
     @Test("a path that is not there throws pathNotFound")
     func missingPath() async throws {
         let fixture = StatPathFixture()

@@ -159,9 +159,12 @@ struct ContainerRootfs: Sendable {
     }
 
     /// Nil when the records cannot be listed: every container's files would look orphaned.
+    /// Loose files, such as Finder's `.DS_Store`, are no containers.
     private func recordedContainers() -> [String]? {
         do {
-            return try FileManager.default.contentsOfDirectory(atPath: bundlesDirectory.path)
+            return try FileManager.default.contentsOfDirectory(at: bundlesDirectory, includingPropertiesForKeys: [.isRegularFileKey])
+                .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) != true }
+                .map(\.lastPathComponent)
         } catch CocoaError.fileReadNoSuchFile {
             return []
         } catch {

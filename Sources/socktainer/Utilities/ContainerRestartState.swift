@@ -45,7 +45,7 @@ actor ContainerRestartState {
     }
 
     func clearPendingRestart(id: String, unlessStartedSince generation: Int) {
-        guard isCurrent(id: id, generation: generation) else { return }
+        guard isCurrent(id: id, generation: generation) || isSuspended(id: id, generation: generation) else { return }
         pendingRestart.remove(id)
     }
 
@@ -111,9 +111,15 @@ actor ContainerRestartState {
         suspended[id]?.awaited == true
     }
 
+    /// Whether a restart is stopping the run of `generation`.
+    private func isSuspended(id: String, generation: Int) -> Bool {
+        guard let run = suspended[id] else { return false }
+        return run.observed == generation && isCurrent(id: id, generation: run.by)
+    }
+
     /// `isCurrent`, for the observer of an exit: waits while a restart is stopping the run.
     func observes(id: String, generation: Int) async -> Bool {
-        while let run = suspended[id], run.observed == generation, isCurrent(id: id, generation: run.by) {
+        while isSuspended(id: id, generation: generation) {
             suspended[id]?.awaited = true
             try? await Task.sleep(nanoseconds: 50_000_000)
         }

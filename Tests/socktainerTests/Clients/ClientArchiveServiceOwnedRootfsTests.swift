@@ -83,12 +83,44 @@ struct ClientArchiveServiceOwnedRootfsTests {
         let container = try fixture.makeContainerOwningRootfs()
         let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
 
-        await #expect(throws: ClientArchiveError.self) {
+        await #expect {
             try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+        } throws: { error in
+            guard case ClientArchiveError.containerNotFound = error else { return false }
+            return true
         }
 
         await #expect(throws: ClientArchiveError.self) {
             try await fixture.service.statPath(container: container, path: "/srv/seed")
+        }
+    }
+
+    @Test("a rootfs is rebuilt on the executor for blocking disk work")
+    func rebuildsRunOnTheRootfsExecutor() async throws {
+        let executor = CountingExecutor()
+        let fixture = OwnedRootfsFixture(rootfsExecutor: executor)
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs()
+        let upload = try fixture.makeTar(directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:])
+
+        try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+
+        #expect(executor.jobs > 0)
+        #expect(try await fixture.service.statPath(container: container, path: "/srv/seed/orders.sql").size == 10)
+    }
+
+    @Test("a hard link in the upload is refused by name instead of being left out")
+    func hardLinkIsRefused() async throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs()
+        let upload = try fixture.makeTar(
+            directories: ["seed"], files: ["seed/orders.sql": "select 1;\n"], links: [:], hardLinks: ["seed/latest.sql": "seed/orders.sql"])
+
+        await #expect {
+            try await fixture.service.putArchive(container: container, path: "/srv", tarPath: upload, noOverwriteDirNonDir: true)
+        } throws: { error in
+            "\(error)".contains("unsupported archive entry type: seed/")
         }
     }
 
@@ -328,6 +360,23 @@ struct ClientArchiveServiceOwnedRootfsTests {
         #expect(try Data(contentsOf: fixture.service.getRootfsPath(containerId: container.id)) == rootfsBefore)
     }
 
+    @Test("a path that cannot be read is an error, not a path without a symlink")
+    func unreadableSymlinkIsAnError() throws {
+        let fixture = OwnedRootfsFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerOwningRootfs(links: ["/var/run": "/run"])
+        let rootfs = fixture.service.getRootfsPath(containerId: container.id)
+        let symlinks = RootfsSymlinks(rootfs: rootfs, reader: try EXT4.EXT4Reader(blockDevice: FilePath(rootfs.path)))
+        #expect(try symlinks.target(of: "/var/run") == "/run")
+        #expect(try symlinks.target(of: "/var/lib") == nil)
+        #expect(try symlinks.target(of: "/etc/passwd/backup") == nil)
+
+        try FileHandle(forWritingTo: rootfs).truncate(atOffset: 0)
+
+        #expect(throws: (any Error).self) { try symlinks.target(of: "/var/run") }
+        #expect(throws: (any Error).self) { try symlinks.resolve("/var/run/orders") }
+    }
+
     @Test("a symlink is copied out whatever the length of its target", arguments: [59, 60, 61, 700])
     func symlinkTargetsOfAnyLengthAreCopiedOut(length: Int) async throws {
         let fixture = OwnedRootfsFixture()
@@ -360,23 +409,6 @@ struct ClientArchiveServiceOwnedRootfsTests {
     @Test("export of a never-started container reads its owned rootfs")
     func exportReadsOwnedRootfs() async throws {
         let fixture = OwnedRootfsFixture()
-    @Test("a path that cannot be read is an error, not a path without a symlink")
-    func unreadableSymlinkIsAnError() throws {
-        let fixture = OwnedRootfsFixture()
-        defer { fixture.cleanUp() }
-        let container = try fixture.makeContainerOwningRootfs(links: ["/var/run": "/run"])
-        let rootfs = fixture.service.getRootfsPath(containerId: container.id)
-        let symlinks = RootfsSymlinks(rootfs: rootfs, reader: try EXT4.EXT4Reader(blockDevice: FilePath(rootfs.path)))
-        #expect(try symlinks.target(of: "/var/run") == "/run")
-        #expect(try symlinks.target(of: "/var/lib") == nil)
-        #expect(try symlinks.target(of: "/etc/passwd/backup") == nil)
-
-        try FileHandle(forWritingTo: rootfs).truncate(atOffset: 0)
-
-        #expect(throws: (any Error).self) { try symlinks.target(of: "/var/run") }
-        #expect(throws: (any Error).self) { try symlinks.resolve("/var/run/orders") }
-    }
-
         defer { fixture.cleanUp() }
         try fixture.writeOwnedRootfs(containerId: "web", files: ["/app/config.yml": "owned\n"])
 
@@ -567,6 +599,19 @@ private actor OverlappingAdoptions {
     }
 }
 
+private final class CountingExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "rootfs-rebuild")
+    private let count = OSAllocatedUnfairLock(initialState: 0)
+
+    var jobs: Int { count.withLock { $0 } }
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        count.withLock { $0 += 1 }
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+    }
+}
+
 struct OwnedRootfsFixture {
     let appSupport: URL
     let service: ClientArchiveService
@@ -577,12 +622,13 @@ struct OwnedRootfsFixture {
         adoptOwnedRootfs: @escaping @Sendable (ContainerSnapshot, String, Filesystem) async throws -> Void = { container, _, _ in
             Issue.record("unexpected rootfs adoption for \(container.id)")
         },
-        currentContainer: @escaping @Sendable (String) async throws -> ContainerSnapshot = { OwnedRootfsFixture.makeContainer(id: $0) }
+        currentContainer: @escaping @Sendable (String) async throws -> ContainerSnapshot = { OwnedRootfsFixture.makeContainer(id: $0) },
+        rootfsExecutor: any TaskExecutor = BlockingDiskExecutor.shared
     ) {
         appSupport = FileManager.default.temporaryDirectory.appendingPathComponent("owned-rootfs-\(UUID().uuidString)")
         service = ClientArchiveService(
             appSupportPath: appSupport, flushGuest: { _ in }, preStartInjections: preStartInjections,
-            adoptOwnedRootfs: adoptOwnedRootfs, currentContainer: currentContainer)
+            adoptOwnedRootfs: adoptOwnedRootfs, currentContainer: currentContainer, rootfsExecutor: rootfsExecutor)
         rootfs = ContainerRootfs(appSupport: appSupport)
     }
 
@@ -689,7 +735,9 @@ struct OwnedRootfsFixture {
         try formatter.close()
     }
 
-    func makeTar(directories: [String], files: [String: String], links: [String: String], roots: [String]? = nil) throws -> URL {
+    func makeTar(
+        directories: [String], files: [String: String], links: [String: String], hardLinks: [String: String] = [:], roots: [String]? = nil
+    ) throws -> URL {
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("upload-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         for directory in directories {
@@ -702,6 +750,9 @@ struct OwnedRootfsFixture {
         for (path, target) in links {
             try FileManager.default.createSymbolicLink(
                 atPath: staging.appendingPathComponent(path).path, withDestinationPath: target)
+        }
+        for (path, target) in hardLinks {
+            try FileManager.default.linkItem(at: staging.appendingPathComponent(target), to: staging.appendingPathComponent(path))
         }
         let tarPath = staging.appendingPathExtension("tar")
         let tar = Process()

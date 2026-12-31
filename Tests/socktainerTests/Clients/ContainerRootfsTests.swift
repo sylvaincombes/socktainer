@@ -287,7 +287,7 @@ struct ContainerRootfsTests {
             try await Task.sleep(for: .milliseconds(50))
             try FileManager.default.removeItem(at: bundle)
         }()
-        await fixture.rootfs.releaseReaped(hexId: Self.webId, retryDelay: .milliseconds(20))
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retries: 500, retryDelay: .milliseconds(20))
         try await appleReap
 
         #expect(!FileManager.default.fileExists(atPath: owned.source))
@@ -306,7 +306,7 @@ struct ContainerRootfsTests {
             try await Task.sleep(for: .milliseconds(50))
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
         }()
-        await fixture.rootfs.releaseReaped(hexId: Self.webId, retryDelay: .milliseconds(20))
+        await fixture.rootfs.releaseReaped(hexId: Self.webId, retries: 500, retryDelay: .milliseconds(20))
         try await writableAgain
 
         #expect(!FileManager.default.fileExists(atPath: owned.source))
@@ -373,6 +373,35 @@ struct ContainerRootfsTests {
         let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
         let owned = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
         try fixture.writeBundleFile(containerId: "web", name: "runtime-configuration.json", data: Data("{\"runtimeData\":\"\"}".utf8))
+
+        #expect(fixture.rootfs.sweep().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: owned.source))
+    }
+
+    @Test("a loose file beside the container records does not stop the sweep")
+    func looseFileDoesNotStopSweep() throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let web = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        try fixture.recordCreate(containerId: "web", override: web)
+        let reaped = try fixture.rootfs.provision(hexId: Self.apiId, cloning: snapshot, readOnly: false)
+        try Data().write(to: fixture.appSupport.appendingPathComponent("containers/.DS_Store"))
+
+        fixture.rootfs.sweep()
+
+        #expect(FileManager.default.fileExists(atPath: web.source))
+        #expect(!FileManager.default.fileExists(atPath: reaped.source))
+    }
+
+    @Test("a container folder without a record makes the sweep delete nothing")
+    func folderWithoutRecordStopsSweep() throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let owned = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        try FileManager.default.createDirectory(
+            at: fixture.appSupport.appendingPathComponent("containers/web"), withIntermediateDirectories: true)
 
         #expect(fixture.rootfs.sweep().isEmpty)
         #expect(FileManager.default.fileExists(atPath: owned.source))
