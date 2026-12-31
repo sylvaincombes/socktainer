@@ -372,7 +372,7 @@ struct ContainerLifecycleTests {
         var steps = container.steps()
         steps.admission = VMLifecycleAdmission(limit: 1)
         let limited = steps
-        PendingCopyUps.shared.begin(containerId: id)
+        await PendingCopyUps.shared.begin(containerId: id)
         let starting = Task {
             if restart {
                 _ = try await ClientContainerService.restartSerialized(id: id, hexId: "\(id)-hex", steps: limited) { _ in }
@@ -424,6 +424,28 @@ struct ContainerLifecycleTests {
         await rebuilding.value
         try await starting.value
         #expect(await container.launches == 1)
+        await container.stop()
+    }
+
+    @Test("a container's volumes and rootfs may not be written while it starts or restarts, only after", arguments: [true, false])
+    func holdsBackWrites(restart: Bool) async throws {
+        let id = "gate-writes-\(restart)"
+        let container = try FakeAppleContainer(id)
+        let launching = Latch()
+        let steps = container.steps(onStart: { await launching.wait() })
+        let starting = Task {
+            if restart {
+                _ = try await ClientContainerService.restartSerialized(id: id, hexId: "\(id)-hex", steps: steps) { _ in }
+            } else {
+                try await start(id, steps)
+            }
+        }
+        try await reachable(launching)
+        #expect(!PendingCopyUps.shared.beginUnlessStarting(containerId: id))
+        await launching.open()
+        try await starting.value
+        #expect(PendingCopyUps.shared.beginUnlessStarting(containerId: id))
+        PendingCopyUps.shared.finish(containerId: id)
         await container.stop()
     }
 

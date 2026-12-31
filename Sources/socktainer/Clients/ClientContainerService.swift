@@ -681,20 +681,21 @@ struct ClientContainerService: ClientContainerProtocol {
             guard current.status == .stopped, current.startedDate == nil else {
                 throw ClientArchiveError.operationFailed(message: "container \(container.id) started while the copy was prepared")
             }
+            let configuration = pinningCreation(current)
             let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id)
             let kernel = try await ClientKernel.getDefaultKernel(for: .current)
             try await client.withClient { try await $0.delete(id: container.id, force: true) }
             do {
                 try await client.withClient {
                     try await $0.create(
-                        configuration: current.configuration,
+                        configuration: configuration,
                         options: ContainerCreateOptions(autoRemove: recorded.autoRemove, rootFsOverride: rootfs),
                         kernel: kernel)
                 }
             } catch {
                 do {
                     try await client.withClient {
-                        try await $0.create(configuration: current.configuration, options: recorded, kernel: kernel)
+                        try await $0.create(configuration: configuration, options: recorded, kernel: kernel)
                     }
                 } catch {
                     throw ClientContainerError.notFound(id: container.id)
@@ -714,10 +715,13 @@ struct ClientContainerService: ClientContainerProtocol {
 
     /// `container`'s configuration with its creation time in a label: without it, the time is
     /// read from the container's directory, which a rebuild replaces, and its Docker id with it.
-    static func pinningCreation(_ container: ContainerSnapshot) -> ContainerConfiguration {
+    static func pinningCreation(
+        _ container: ContainerSnapshot,
+        creationDate: (ContainerSnapshot) -> Date? = AppleContainerTimestampResolver.containerCreationDate
+    ) -> ContainerConfiguration {
         var configuration = container.configuration
         let label = AppleContainerTimestampResolver.legacyCreationTimestampLabel
-        if configuration.labels[label] == nil, let created = AppleContainerTimestampResolver.containerCreationDate(container) {
+        if configuration.labels[label] == nil, let created = creationDate(container) {
             configuration.labels[label] = String(created.timeIntervalSince1970)
         }
         return configuration
