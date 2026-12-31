@@ -1058,7 +1058,7 @@ struct ContainerLifecycleTests {
     /// Parks stdio for `id` as an attach would.
     private func park(_ id: String) async throws -> (pipes: StdioPipes, token: UUID) {
         let pipes = try #require(StdioPipes.make(.all))
-        let token = try #require(await PendingAttachStart.shared.park(containerId: id, pipes: pipes))
+        let token = try #require(await PendingAttachStart.shared.park(containerId: id, hexId: "\(id)-hex", pipes: pipes))
         #expect(await PendingAttachStart.shared.adopt(containerId: id, token: token))
         return (pipes, token)
     }
@@ -1072,6 +1072,21 @@ struct ContainerLifecycleTests {
         let started = try await PendingAttachStart.shared.waitForStart(containerId: id, token: token)
         #expect(started.codeGeneration == (await codes.currentGeneration(id: id)))
         pipes.closeAll()
+    }
+
+    @Test("a start gives no output to an attach left by a removed container of the same name")
+    func leftoverAttach() async throws {
+        let id = "gate-leftover-attach"
+        let container = try FakeAppleContainer(id)
+        let pipes = try #require(StdioPipes.make(.all))
+        defer { pipes.closeAll() }
+        let token = try #require(await PendingAttachStart.shared.park(containerId: id, hexId: "removed-hex", pipes: pipes))
+        #expect(await PendingAttachStart.shared.adopt(containerId: id, token: token))
+        try await start(id, container.steps())
+        await #expect(throws: PendingAttachStart.WaitError.self) {
+            _ = try await PendingAttachStart.shared.waitForStart(containerId: id, token: token)
+        }
+        await container.stop()
     }
 
     @Test("a start that finds the container running fails only the attach parked for it", arguments: [true, false])

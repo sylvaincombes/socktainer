@@ -80,13 +80,16 @@ struct ContainerDeleteExecCleanupTests {
         await ExecManager.shared.remove(id: replacement)
     }
 
-    @Test("Deleting a container that is already gone natively still drops the cached instance's execs")
+    @Test("Deleting a container that is already gone natively still drops the cached instance's execs and waiting attach")
     func deleteOfVanishedContainerPurgesExecs() async throws {
         let suffix = UUID().uuidString.lowercased()
         let nativeId = "delete-exec-gone-\(suffix)"
         let hexId = DockerContainerID.hexId(nativeId: nativeId, createdAt: Date(timeIntervalSince1970: 200))
         await ContainerInfoCache.shared.set(hexId: hexId, nativeId: nativeId, image: "alpine:latest", labels: [:])
         let exec = await ExecManager.shared.create(config: Self.makeConfig(nativeId, hexId: hexId))
+        let pipes = try #require(StdioPipes.make(.all))
+        defer { pipes.closeAll() }
+        #expect(await PendingAttachStart.shared.park(containerId: nativeId, hexId: hexId, pipes: pipes) != nil)
 
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
@@ -100,6 +103,7 @@ struct ContainerDeleteExecCleanupTests {
         }
 
         #expect(await ExecManager.shared.get(id: exec) == nil, "exec must not outlive a container removed elsewhere")
+        #expect(await PendingAttachStart.shared.parkedToken(containerId: nativeId) == nil)
     }
 
     @Test(

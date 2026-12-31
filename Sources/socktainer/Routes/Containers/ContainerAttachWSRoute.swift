@@ -86,7 +86,10 @@ extension ContainerAttachWSRoute {
 
         // Docker holds the attach open until the container is started; `POST /start` boots it
         // with these pipes (PendingAttachStart).
-        guard let token = await PendingAttachStart.shared.park(containerId: container.id, pipes: pipes) else {
+        guard
+            let token = await PendingAttachStart.shared.park(
+                containerId: container.id, hexId: DockerContainerID.hexId(for: container), pipes: pipes)
+        else {
             pipes.closeAll()
             try? await ws.close(code: .policyViolation)
             return

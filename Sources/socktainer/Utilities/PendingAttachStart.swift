@@ -48,6 +48,7 @@ actor PendingAttachStart {
 
     private struct Entry {
         let token: UUID
+        let hexId: String
         let pipes: StdioPipes
         var adopted = false
         var adoptionWaiters: [CheckedContinuation<Void, Never>] = []
@@ -61,10 +62,12 @@ actor PendingAttachStart {
 
     /// Parks `pipes` until the container is started. Returns nil when another attach is already
     /// waiting on the same container; Apple Container gives a container one set of stdio.
-    func park(containerId: String, pipes: StdioPipes) -> UUID? {
+    /// `hexId` tells the container apart from an earlier one with the same name.
+    func park(containerId: String, hexId: String, pipes: StdioPipes) -> UUID? {
+        releaseLeftover(containerId: containerId, currentHexId: hexId)
         guard entries[containerId] == nil else { return nil }
         let token = UUID()
-        entries[containerId] = Entry(token: token, pipes: pipes)
+        entries[containerId] = Entry(token: token, hexId: hexId, pipes: pipes)
         log.info("[attach] parked stdio for \(containerId) until it is started")
         let timeout = adoptionTimeoutNs
         Task {
@@ -88,10 +91,32 @@ actor PendingAttachStart {
 
     private func releaseIfUnadopted(containerId: String, token: UUID) {
         guard let entry = entries[containerId], entry.token == token, !entry.adopted, !entry.claimed else { return }
+        end(containerId: containerId, entry: entry)
+        log.info("[attach] attach stream for \(containerId) never started; released its stdio")
+    }
+
+    private func end(containerId: String, entry: Entry) {
         entries.removeValue(forKey: containerId)
         entry.pipes.closeAll()
+        entry.waiter?.resume(throwing: WaitError.notStarted)
         entry.adoptionWaiters.forEach { $0.resume() }
-        log.info("[attach] attach stream for \(containerId) never started; released its stdio")
+    }
+
+    /// Ends the attach waiting for a container that was removed. Pipes that a start has claimed
+    /// are left to it: it fails and ends the attach itself.
+    func release(hexId: String) {
+        for (containerId, entry) in entries where entry.hexId == hexId && !entry.claimed {
+            end(containerId: containerId, entry: entry)
+            log.info("[attach] \(containerId) was removed before it was started; released its stdio")
+        }
+    }
+
+    /// Ends an attach left by an earlier container with the same name, e.g. one removed with
+    /// Apple's CLI.
+    private func releaseLeftover(containerId: String, currentHexId: String) {
+        guard let entry = entries[containerId], entry.hexId != currentHexId, !entry.claimed else { return }
+        end(containerId: containerId, entry: entry)
+        log.info("[attach] \(containerId) is now another container; released the stdio parked for the earlier one")
     }
 
     /// The token of the attach waiting now, for `claim(containerId:parkedAs:)`.
@@ -103,7 +128,8 @@ actor PendingAttachStart {
     /// the caller then owns, or nil when no attach is waiting, or, given `parked` (`parkedToken`),
     /// not that one. A start that arrives before the attach stream has adopted its entry waits
     /// for it, so the pipes only go to a container whose output has a reader.
-    func claim(containerId: String, parkedAs parked: UUID? = nil) async -> StdioPipes? {
+    func claim(containerId: String, hexId: String? = nil, parkedAs parked: UUID? = nil) async -> StdioPipes? {
+        if let hexId { releaseLeftover(containerId: containerId, currentHexId: hexId) }
         guard var entry = entries[containerId], !entry.claimed else { return nil }
         if let parked, entry.token != parked { return nil }
         if !entry.adopted {

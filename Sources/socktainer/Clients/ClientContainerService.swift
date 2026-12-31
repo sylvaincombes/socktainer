@@ -887,7 +887,7 @@ struct ClientContainerService: ClientContainerProtocol {
         let containerId = container.id
         let codeGeneration = await ContainerExitCodeStore.shared.beginLaunch(id: containerId, hexId: hexId)
         // Claimed before anything can fail, so every failure below reaches the waiting attach.
-        let attached = await PendingAttachStart.shared.claim(containerId: containerId)
+        let attached = await PendingAttachStart.shared.claim(containerId: containerId, hexId: hexId)
 
         var booted: (any ClientProcess)?
         var handedOver = false
@@ -1043,9 +1043,9 @@ struct ClientContainerService: ClientContainerProtocol {
     /// Removes a container the way `delete(id:)` and `prune(filters:)` both must: the
     /// remove intent precedes the native delete, so a daemon that dies mid-delete can't
     /// let the next startup restore an instance the user asked to remove, and a
-    /// successful delete forgets the container's network-connect aliases and drops its
-    /// execs. `hexId` must be computed before the native delete, which removes the
-    /// timestamp it's derived from.
+    /// successful delete forgets the container's network-connect aliases, drops its
+    /// execs and ends an attach waiting for its start. `hexId` must be computed before the
+    /// native delete, which removes the timestamp it's derived from.
     static func removeInstance(
         hexId: String,
         nativeId: String,
@@ -1061,6 +1061,7 @@ struct ClientContainerService: ClientContainerProtocol {
             operation: {
                 try await deleteNative(nativeId: nativeId, nativeDelete)
                 await ExecManager.shared.removeAll(forContainerHexId: hexId)
+                await PendingAttachStart.shared.release(hexId: hexId)
             },
             complete: {
                 await store.remove(id: hexId)
