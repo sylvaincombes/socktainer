@@ -16,6 +16,11 @@ struct PendingAttachStartTests {
         try #require(StdioPipes.make(.all))
     }
 
+    private func started(as processId: String) throws -> PendingAttachStart.Started {
+        let container = try makeContainerSnapshot(nativeId: "c1", networks: [], labels: [:], status: .stopped)
+        return .init(container: container, process: StubProcess(id: processId), codeGeneration: 0)
+    }
+
     @Test("a start that finishes before the attach waits still reaches it")
     func finishBeforeWait() async throws {
         let registry = PendingAttachStart()
@@ -25,7 +30,7 @@ struct PendingAttachStartTests {
         #expect(await registry.adopt(containerId: "c1", token: token))
 
         #expect(await registry.claim(containerId: "c1") != nil)
-        await registry.finish(containerId: "c1", result: .success(.init(process: StubProcess(id: "p1"), codeGeneration: 0)))
+        await registry.finish(containerId: "c1", result: .success(try started(as: "p1")))
 
         let started = try await registry.waitForStart(containerId: "c1", token: token)
         #expect(started.process.id == "p1")
@@ -42,7 +47,7 @@ struct PendingAttachStartTests {
         let waiter = Task { try await registry.waitForStart(containerId: "c1", token: token) }
         try await Task.sleep(nanoseconds: 20_000_000)
         #expect(await registry.claim(containerId: "c1") != nil)
-        await registry.finish(containerId: "c1", result: .success(.init(process: StubProcess(id: "p2"), codeGeneration: 0)))
+        await registry.finish(containerId: "c1", result: .success(try started(as: "p2")))
 
         #expect(try await waiter.value.process.id == "p2")
     }
@@ -89,7 +94,7 @@ struct PendingAttachStartTests {
         #expect(await registry.claim(containerId: "c1") != nil)
         #expect(await registry.cancel(containerId: "c1", token: token) == false, "the start path owns the pipes now")
 
-        await registry.finish(containerId: "c1", result: .success(.init(process: StubProcess(id: "p3"), codeGeneration: 0)))
+        await registry.finish(containerId: "c1", result: .success(try started(as: "p3")))
         #expect(try await registry.waitForStart(containerId: "c1", token: token).process.id == "p3")
     }
 
@@ -189,7 +194,7 @@ struct PendingAttachStartTests {
         let starter = Task {
             try await Task.sleep(nanoseconds: 20_000_000)
             _ = await PendingAttachStart.shared.claim(containerId: id)
-            await PendingAttachStart.shared.finish(containerId: id, result: .success(.init(process: StubProcess(id: "p4"), codeGeneration: 0)))
+            await PendingAttachStart.shared.finish(containerId: id, result: .success(try self.started(as: "p4")))
         }
         let started = await PendingAttachStart.awaitStart(
             containerId: id, token: token, pipes: pipes,
@@ -289,6 +294,25 @@ struct PendingAttachStartTests {
         #expect(await registry.parkedToken(containerId: "web-old") == token)
         await registry.release(hexId: "renamed-hex")
         #expect(await registry.parkedToken(containerId: "web-old") == nil)
+    }
+
+    @Test("a client that leaves after a rename gets its pipes back, and a reused name leaves it alone")
+    func renameMovesWaitingAttach() async throws {
+        let registry = PendingAttachStart()
+        let (pipes, other) = (try makePipes(), try makePipes())
+        defer {
+            pipes.closeAll()
+            other.closeAll()
+        }
+        let token = try #require(await registry.park(containerId: "web", hexId: "web-hex", pipes: pipes))
+
+        await registry.renamed(hexId: "web-hex", to: "web-1")
+
+        #expect(await registry.park(containerId: "web", hexId: "new-hex", pipes: other) != nil, "the old name is free")
+        #expect(await registry.adopt(containerId: "web", token: token))
+        #expect(await registry.parkedToken(containerId: "web-1") == token)
+        #expect(await registry.cancel(containerId: "web", token: token))
+        #expect(await registry.parkedToken(containerId: "web-1") == nil)
     }
 
     @Test("a start does not take the attach of a removed container of the same name")

@@ -40,7 +40,7 @@ extension ContainerAttachWSRoute {
                 Task {
                     if container.status == .stopped {
                         await handleStopped(
-                            ws: ws, req: req, client: client, hexId: id, container: container, query: query)
+                            ws: ws, req: req, client: client, hexId: DockerContainerID.hexId(for: container), container: container, query: query)
                     } else {
                         await handleRunning(ws: ws, req: req, container: container, query: query)
                     }
@@ -90,6 +90,9 @@ extension ContainerAttachWSRoute {
         let token: UUID
         do {
             token = try await ContainerAttachRoute.parkForStart(container: container, pipes: pipes, client: client)
+        } catch let started as ContainerAttachRoute.ContainerStartedMeanwhile {
+            await handleRunning(ws: ws, req: req, container: started.container, query: query)
+            return
         } catch {
             req.logger.warning("[attach] refused the WebSocket attach to \(container.id): \(error)")
             try? await ws.close(code: .policyViolation)
@@ -104,6 +107,7 @@ extension ContainerAttachWSRoute {
             return
         }
 
+        let container = started.container
         let process = started.process
         // Joins the run `POST /start` opened for this start.
         let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)

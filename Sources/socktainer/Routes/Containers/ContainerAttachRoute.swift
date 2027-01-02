@@ -165,16 +165,20 @@ extension ContainerAttachRoute {
                 // upgrade but return a Vapor streaming body — the same approach the original
                 // log-file path used. The key improvement is pipe-based bootstrapping which
                 // eliminates the race condition for fast-exiting containers (#220).
-                return try await attachStoppedOutputOnly(
-                    req: req,
-                    client: client,
-                    hexId: id,
-                    container: container,
-                    query: query,
-                    isTTY: isTTY,
-                    isUpgrade: isUpgrade,
-                    hasConnectionUpgrade: hasConnectionUpgrade
-                )
+                do {
+                    return try await attachStoppedOutputOnly(
+                        req: req,
+                        client: client,
+                        hexId: DockerContainerID.hexId(for: container),
+                        container: container,
+                        query: query,
+                        isTTY: isTTY,
+                        isUpgrade: isUpgrade,
+                        hasConnectionUpgrade: hasConnectionUpgrade
+                    )
+                } catch is ContainerStartedMeanwhile {
+                    return try await handleAttachRequest(req: req, client: client)
+                }
             }
             // stdin=true (docker run -it): full bidirectional pipe approach via TCP upgrade.
             // Note: Docker CLI sends Connection: Upgrade even for non-stdin docker run, so
@@ -182,7 +186,7 @@ extension ContainerAttachRoute {
             return try await handleAttachWithStdin(
                 req: req,
                 client: client,
-                hexId: id,
+                hexId: DockerContainerID.hexId(for: container),
                 container: container,
                 query: query,
                 isUpgrade: isUpgrade,
@@ -309,7 +313,8 @@ extension ContainerAttachRoute {
 
     /// Parks `pipes` for the container's next start. Fails, and closes them, when another client
     /// is already attached and waiting for it (a container gets one set of stdio when it boots),
-    /// or when the container was removed since `container` was looked up.
+    /// or when the container was removed or started (`ContainerStartedMeanwhile`) since `container`
+    /// was looked up.
     static func parkForStart(
         container: ContainerSnapshot, pipes: StdioPipes, client: ClientContainerProtocol, registry: PendingAttachStart = .shared
     ) async throws -> UUID {
@@ -322,8 +327,9 @@ extension ContainerAttachRoute {
             throw error
         }
         do {
-            // Once parked: a removal from here on finds the attach and ends it.
-            try await requireExists(container, hexId: hexId, client: client)
+            // Once parked: a removal or a start from here on finds the attach.
+            let current = try await requireExists(container, hexId: hexId, client: client)
+            guard current.status == .stopped else { throw ContainerStartedMeanwhile(container: current) }
         } catch {
             if await registry.cancel(containerId: container.id, token: token) { pipes.closeAll() }
             throw error
@@ -345,10 +351,21 @@ extension ContainerAttachRoute {
         return token
     }
 
-    private static func requireExists(_ container: ContainerSnapshot, hexId: String, client: ClientContainerProtocol) async throws {
-        guard try await client.getContainer(hexId: hexId, nativeId: container.id) != nil else {
+    /// An attach found the container stopped, but it has started since.
+    struct ContainerStartedMeanwhile: AbortError {
+        let container: ContainerSnapshot
+        var status: HTTPResponseStatus { .conflict }
+        var reason: String { "Container is in \(container.status) state and cannot be attached to" }
+    }
+
+    @discardableResult
+    private static func requireExists(
+        _ container: ContainerSnapshot, hexId: String, client: ClientContainerProtocol
+    ) async throws -> ContainerSnapshot {
+        guard let current = try await client.getContainer(hexId: hexId, nativeId: container.id) else {
             throw Abort(.notFound, reason: "No such container: \(container.id)")
         }
+        return current
     }
 
     /// Returns once a write to `writer` fails, which is how a streaming body learns that its
@@ -435,6 +452,7 @@ extension ContainerAttachRoute {
                         containerId: container.id, token: token, pipes: pipes,
                         clientGone: { await untilWriteFails(writer, isTTY: isTTY) })
                 else { return }
+                let container = started.container
                 let process = started.process
                 // Joins the run `POST /start` opened for this start.
                 let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
@@ -581,6 +599,7 @@ extension ContainerAttachRoute {
                     streamContinuation.finish()
                     return
                 }
+                let container = started.container
                 let process = started.process
                 // Joins the run `POST /start` opened for this start.
                 let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
@@ -698,6 +717,7 @@ extension ContainerAttachRoute {
                 _ = try? await channel.close()
                 return
             }
+            let container = started.container
             let process = started.process
             // Joins the run `POST /start` opened for this start.
             let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)

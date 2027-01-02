@@ -904,10 +904,12 @@ struct ClientContainerService: ClientContainerProtocol {
             try await steps.beforeStart(containerId)
             await VolumeImageGate.shared.launching(hexId: hexId)
             try await process.start()
+            await PendingAttachStart.shared.launchEnded(hexId: hexId)
         } catch {
             // Only what runs now counts, e.g. when Apple's reply was lost, or `container start` won.
             var runs = isBenignStartRace(error)
             if !runs { runs = await steps.runsAfterFailure(id: containerId) }
+            await PendingAttachStart.shared.launchEnded(hexId: hexId)
             if !runs || booted == nil, let attached {
                 if handedOver { attached.closeAfterHandoff() } else { attached.closeAll() }
                 await PendingAttachStart.shared.finish(containerId: containerId, result: .failure(error))
@@ -928,7 +930,7 @@ struct ClientContainerService: ClientContainerProtocol {
         if attached != nil {
             // The attach stream takes it from here, including recording the exit code.
             await PendingAttachStart.shared.finish(
-                containerId: containerId, result: .success(.init(process: booted, codeGeneration: codeGeneration)))
+                containerId: containerId, result: .success(.init(container: container, process: booted, codeGeneration: codeGeneration)))
             return generation
         }
 
@@ -1109,6 +1111,7 @@ struct ClientContainerService: ClientContainerProtocol {
             }
 
             // Keep the Docker id: clients hold it across the rename (Compose starts by it).
+            let hexId = DockerContainerID.hexId(for: container)
             let original = Self.pinningCreation(container)
             var configuration = original
             configuration.id = newId
@@ -1144,6 +1147,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 }
                 throw error
             }
+            await PendingAttachStart.shared.renamed(hexId: hexId, to: newId)
         }
     }
 
