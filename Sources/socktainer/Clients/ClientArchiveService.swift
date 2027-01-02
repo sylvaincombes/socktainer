@@ -182,6 +182,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     }
 
     private let appSupportPath: URL
+    private let rootfs: ContainerRootfs
     private let flushTimeout: Duration
     private let flushDeadline: @Sendable (Duration) async throws -> Void
     private let flushGuest: @Sendable (ContainerSnapshot) async throws -> Void
@@ -199,6 +200,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     static let defaultFlushTimeout: Duration = .seconds(5)
 
     /// - Parameters:
+    ///   - stateDirectory: where root filesystems are provisioned; `appSupportPath` by default.
     ///   - flushTimeout: upper bound on each flush; past it the read proceeds anyway.
     ///   - flushDeadline: waits out `flushTimeout` for one flush; the flush times out
     ///     when it returns. Defaults to `Task.sleep`; injectable so tests decide when a
@@ -220,6 +222,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///   - rootfsExecutor: where a rootfs is rebuilt, which blocks on the disk for seconds.
     init(
         appSupportPath: URL,
+        stateDirectory: URL? = nil,
         flushTimeout: Duration = ClientArchiveService.defaultFlushTimeout,
         flushDeadline: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         flushGuest: @escaping @Sendable (ContainerSnapshot) async throws -> Void = ClientArchiveService.syncGuest,
@@ -233,6 +236,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         rootfsExecutor: any TaskExecutor = BlockingDiskExecutor.shared
     ) {
         self.appSupportPath = appSupportPath
+        rootfs = ContainerRootfs(appSupport: appSupportPath, stateDirectory: stateDirectory)
         self.flushTimeout = flushTimeout
         self.flushDeadline = flushDeadline
         self.flushGuest = flushGuest
@@ -245,7 +249,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     }
 
     func getRootfsPath(containerId: String) -> URL {
-        ContainerRootfs(appSupport: appSupportPath).writablePath(containerId: containerId)
+        rootfs.writablePath(containerId: containerId)
     }
 
     /// Resolve the ext4 file backing a container's rootfs.
@@ -625,7 +629,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     }
 
     private func hasNeverStarted(_ container: ContainerSnapshot) -> Bool {
-        container.startedDate == nil && !ContainerRootfs(appSupport: appSupportPath).hasBooted(containerId: container.id)
+        container.startedDate == nil && !rootfs.hasBooted(containerId: container.id)
     }
 
     /// The mount would hide what is written beneath it once the container boots.
@@ -718,7 +722,6 @@ struct ClientArchiveService: ClientArchiveProtocol {
     private func writeIntoNewOwnedRootfs(
         container: ContainerSnapshot, hexId: String, destinationPath: String, tarPath: URL, noOverwriteDirNonDir: Bool
     ) async throws {
-        let rootfs = ContainerRootfs(appSupport: appSupportPath)
         guard let imageSnapshot = rootfs.imageSnapshot(containerId: container.id) else {
             throw ClientArchiveError.rootfsNotFound(id: container.id)
         }

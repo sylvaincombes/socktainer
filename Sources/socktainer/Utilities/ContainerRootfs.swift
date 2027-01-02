@@ -1,5 +1,6 @@
 import ContainerResource
 import Foundation
+import os
 
 /// The writable root filesystem socktainer provisions for a never-started container
 /// on its first directory or symlink upload, handed to Apple Container through
@@ -9,15 +10,28 @@ import Foundation
 /// Apple Container records the override in the container's
 /// `runtime-configuration.json`; that record, not a file name, says which file a
 /// container owns.
+///
+/// Each instance provisions in its own state directory: a file being filled is in no record
+/// yet, so the startup sweep of another instance would take it for an orphan.
 struct ContainerRootfs: Sendable {
-    static let shared = ContainerRootfs(appSupport: AppleContainerTimestampResolver.appSupportURL)
+    static var shared: ContainerRootfs { configured.withLock { $0 } }
+
+    private static let configured = OSAllocatedUnfairLock(
+        initialState: ContainerRootfs(appSupport: AppleContainerTimestampResolver.appSupportURL))
+
+    static func configure(appSupport: URL, stateDirectory: URL) {
+        configured.withLock { $0 = ContainerRootfs(appSupport: appSupport, stateDirectory: stateDirectory) }
+    }
 
     let appSupport: URL
+    let ownedDirectory: URL
 
+    private static let ownedDirectoryName = "socktainer-rootfs"
     private static let ownedFileExtension = "ext4"
 
-    var ownedDirectory: URL {
-        appSupport.appendingPathComponent("socktainer-rootfs")
+    init(appSupport: URL, stateDirectory: URL? = nil) {
+        self.appSupport = appSupport
+        ownedDirectory = (stateDirectory ?? appSupport).appendingPathComponent(Self.ownedDirectoryName)
     }
 
     private var bundlesDirectory: URL {
@@ -97,8 +111,11 @@ struct ContainerRootfs: Sendable {
             || FileManager.default.fileExists(atPath: bundleRootfs(containerId: containerId).path)
     }
 
+    /// Whichever instance provisioned it: a container is also rebuilt, renamed and deleted
+    /// through another one than it was created through.
     private func isOwned(_ file: URL) -> Bool {
-        file.deletingLastPathComponent().resolvingSymlinksInPath() == ownedDirectory.resolvingSymlinksInPath()
+        file.deletingLastPathComponent().lastPathComponent == Self.ownedDirectoryName
+            && file.pathExtension == Self.ownedFileExtension
     }
 
     private static let provisionTokenLength = UUID().uuidString.count
@@ -123,8 +140,17 @@ struct ContainerRootfs: Sendable {
     func provision(hexId: String, cloning snapshot: Filesystem, readOnly: Bool) throws -> Filesystem {
         try FileManager.default.createDirectory(at: ownedDirectory, withIntermediateDirectories: true)
         let owned = newOwnedFile(hexId: hexId)
-        try FileManager.default.copyItem(atPath: snapshot.source, toPath: owned.path)
+        try Self.cloneOrCopySparsely(snapshot.source, to: owned.path)
         return .block(format: "ext4", source: owned.path, destination: "/", options: readOnly ? ["ro"] : [])
+    }
+
+    /// The state directory may be on another volume, where nothing can be cloned. An image is
+    /// 512 GB, nearly all holes, which `FileManager` would write out.
+    private static func cloneOrCopySparsely(_ source: String, to destination: String) throws {
+        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_DATA_SPARSE)
+        guard copyfile(source, destination, nil, flags) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     func withProvisionedRootfs(
@@ -172,23 +198,24 @@ struct ContainerRootfs: Sendable {
         }
     }
 
+    /// By name, which is unique: a record keeps the path a state directory had before it was moved.
     /// Nil as soon as one record is not understood: its owned file would look orphaned.
-    private func referencedOwnedFiles() -> Set<URL>? {
+    private func referencedOwnedFileNames() -> Set<String>? {
         guard let recordedContainers = recordedContainers() else { return nil }
-        var referenced = Set<URL>()
+        var referenced = Set<String>()
         for containerId in recordedContainers {
             guard let record = understoodRecord(containerId: containerId) else { return nil }
             if let override = ownedOverride(in: record) {
-                referenced.insert(URL(fileURLWithPath: override.source).resolvingSymlinksInPath())
+                referenced.insert(URL(fileURLWithPath: override.source).lastPathComponent)
             }
         }
         return referenced
     }
 
     private func unreferencedOwnedFiles() -> [URL] {
-        guard let referenced = referencedOwnedFiles() else { return [] }
+        guard let referenced = referencedOwnedFileNames() else { return [] }
         return ownedFiles()
-            .filter { !referenced.contains($0.resolvingSymlinksInPath()) }
+            .filter { !referenced.contains($0.lastPathComponent) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 

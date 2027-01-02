@@ -258,12 +258,14 @@ socket.
 ### State directory
 
 socktainer persists some state of its own: restart-policy overrides and container
-lifecycle records, files staged for containers not started yet, and the generated
-`/etc/hosts` files of containers created with `--add-host`. It keeps them in Apple
+lifecycle records, files staged for containers not started yet, the generated
+`/etc/hosts` files of containers created with `--add-host`, and the disks of containers a
+directory was copied into before their first start. It keeps them in Apple
 Container's application support directory by default
 (`~/Library/Application Support/com.apple.container`). `--state-dir` (or
 `SOCKTAINER_STATE_DIR`, the flag winning) moves them to an absolute directory of your
-choosing, created owner-only (`0700`) when missing.
+choosing, created owner-only (`0700`) when missing. Remove the containers created through an
+instance before you delete its state directory: some of them need the files in it.
 
 Each instance rewrites these files whole from what it holds in memory, so two instances
 cannot share a state directory: socktainer locks it while it runs (`socktainer.lock`), and

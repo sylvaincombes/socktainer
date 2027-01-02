@@ -337,6 +337,20 @@ struct ContainerRootfsTests {
         #expect(fixture.rootfs.ownedAllocatedSize(containerId: "legacy") == 0)
     }
 
+    @Test("a container's size adds the owned rootfs to Apple's measurement, and stays unknown without one")
+    func containerSizeIncludesOwnedRootfs() async throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: String(repeating: "x", count: 1_048_576))
+        let override = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        try fixture.recordCreate(containerId: "web", override: override)
+        let owned = Int64(fixture.rootfs.ownedAllocatedSize(containerId: "web"))
+
+        #expect(await ContainerDiskSize.of("web", rootfs: fixture.rootfs) { _ in 4_096 } == owned + 4_096)
+        #expect(await ContainerDiskSize.of("legacy", rootfs: fixture.rootfs) { _ in 4_096 } == 4_096)
+        #expect(await ContainerDiskSize.of("web", rootfs: fixture.rootfs) { _ in throw POSIXError(.ENOENT) } == nil)
+    }
+
     @Test("a record socktainer cannot read makes the sweep delete nothing rather than guess")
     func unreadableRecordStopsSweep() async throws {
         let fixture = RootfsFixture()
@@ -407,6 +421,64 @@ struct ContainerRootfsTests {
         #expect(FileManager.default.fileExists(atPath: owned.source))
     }
 
+    @Test("the startup sweep of one instance keeps the file another is still filling")
+    func sweepKeepsFilesOfAnotherInstance() throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let filledByDefault = try fixture.rootfs.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        let filledByPrivate = try fixture.privateInstance.provision(hexId: Self.apiId, cloning: snapshot, readOnly: false)
+
+        #expect(fixture.privateInstance.sweep().map(\.lastPathComponent) == [URL(fileURLWithPath: filledByPrivate.source).lastPathComponent])
+        #expect(FileManager.default.fileExists(atPath: filledByDefault.source))
+
+        #expect(fixture.rootfs.sweep().map(\.lastPathComponent) == [URL(fileURLWithPath: filledByDefault.source).lastPathComponent])
+    }
+
+    @Test("the startup sweep keeps the rootfs of a container recorded before the state directory was moved")
+    func sweepKeepsRootfsOfMovedStateDirectory() throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let owned = try fixture.privateInstance.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        try fixture.recordCreate(containerId: "web", override: owned)
+        let movedStateDirectory = fixture.appSupport.appendingPathComponent("moved-state")
+        try FileManager.default.moveItem(at: fixture.appSupport.appendingPathComponent("private-instance/state"), to: movedStateDirectory)
+        let restarted = ContainerRootfs(appSupport: fixture.appSupport, stateDirectory: movedStateDirectory)
+
+        #expect(restarted.sweep().isEmpty)
+        #expect(
+            FileManager.default.fileExists(
+                atPath: restarted.ownedDirectory.appendingPathComponent(URL(fileURLWithPath: owned.source).lastPathComponent).path))
+    }
+
+    @Test("a container created through another instance keeps its rootfs when rebuilt, and loses it when deleted")
+    func rootfsOfAnotherInstanceFollowsItsContainer() async throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let snapshot = try fixture.writeImageSnapshot(contents: "image-ext4")
+        let owned = try fixture.privateInstance.provision(hexId: Self.webId, cloning: snapshot, readOnly: false)
+        try fixture.recordCreate(containerId: "web", override: owned)
+
+        #expect(fixture.rootfs.override(containerId: "web")?.source == owned.source)
+        #expect(fixture.rootfs.writablePath(containerId: "web").path == owned.source)
+
+        try await fixture.rootfs.deleting(containerId: "web") {}
+        #expect(!FileManager.default.fileExists(atPath: owned.source))
+    }
+
+    @Test("an image that cannot be copied is reported")
+    func failedProvisionThrows() throws {
+        let fixture = RootfsFixture()
+        defer { fixture.cleanUp() }
+        let missing = Filesystem.block(
+            format: "ext4", source: fixture.appSupport.appendingPathComponent("snapshots/removed/snapshot").path, destination: "/", options: [])
+
+        #expect(throws: POSIXError.self) {
+            try fixture.rootfs.provision(hexId: Self.webId, cloning: missing, readOnly: false)
+        }
+    }
+
     @Test("the startup sweep deletes owned files no container record names and keeps the rest")
     func sweepRemovesUnreferencedFiles() throws {
         let fixture = RootfsFixture()
@@ -429,6 +501,11 @@ private struct NativeCallRejected: Error {}
 private struct RootfsFixture {
     let appSupport: URL
     let rootfs: ContainerRootfs
+
+    /// A second socktainer on the same containers, with a state directory of its own.
+    var privateInstance: ContainerRootfs {
+        ContainerRootfs(appSupport: appSupport, stateDirectory: appSupport.appendingPathComponent("private-instance/state"))
+    }
 
     init() {
         appSupport = FileManager.default.temporaryDirectory.appendingPathComponent("rootfs-\(UUID().uuidString)")

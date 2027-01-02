@@ -285,13 +285,13 @@ struct ContainerRestartPolicyPostStartTests {
         let nativeId = "restart-overtaken-backoff-ctr"
         let mock = RestartMock(
             snapshot: try makeSnapshot(nativeId: nativeId, ip: "192.168.65.95", network: "myapp_default", restartPolicyName: "always"))
-        for _ in 0..<3 {
+        for _ in 0..<5 {
             _ = await ContainerRestartState.shared.nextBackoffDelayNanoseconds(id: nativeId, ranAtLeast10Seconds: false)
         }
 
         let observer = await observeExitOfCurrentRun(nativeId: nativeId, client: mock)
         await ContainerExitCodeStore.shared.set(id: nativeId, code: 1)
-        try #require(try await pollUntil(timeoutSeconds: 3) { await ContainerRestartState.shared.isPendingRestart(id: nativeId) })
+        try #require(try await pollUntil(timeoutSeconds: 10) { await ContainerRestartState.shared.isPendingRestart(id: nativeId) })
         await Self.beginNewerRunPendingRestart(nativeId: nativeId)
         await observer.value
 

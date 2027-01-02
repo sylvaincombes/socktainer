@@ -626,10 +626,11 @@ struct OwnedRootfsFixture {
         rootfsExecutor: any TaskExecutor = BlockingDiskExecutor.shared
     ) {
         appSupport = FileManager.default.temporaryDirectory.appendingPathComponent("owned-rootfs-\(UUID().uuidString)")
+        let stateDirectory = appSupport.appendingPathComponent("private-instance/state")
         service = ClientArchiveService(
-            appSupportPath: appSupport, flushGuest: { _ in }, preStartInjections: preStartInjections,
+            appSupportPath: appSupport, stateDirectory: stateDirectory, flushGuest: { _ in }, preStartInjections: preStartInjections,
             adoptOwnedRootfs: adoptOwnedRootfs, currentContainer: currentContainer, rootfsExecutor: rootfsExecutor)
-        rootfs = ContainerRootfs(appSupport: appSupport)
+        rootfs = ContainerRootfs(appSupport: appSupport, stateDirectory: stateDirectory)
     }
 
     func makeContainerOwningRootfs(
