@@ -25,13 +25,54 @@ struct RemoteBuildContextTests {
         #expect(RemoteBuildContext.kind(of: Data(magic + [0, 0, 0, 0])) == .archive)
     }
 
-    @Test(arguments: ["git://github.com/org/repo", "https://github.com/org/repo.git", "file:///etc/passwd", "ftp://host/ctx.tar", "not a url", "https://"])
+    @Test(arguments: ["file:///etc/passwd", "ftp://host/ctx.tar", "not a url", "https://"])
     func onlyAnHttpUrlOfAFileIsFetched(remote: String) async {
         do {
             _ = try await BuildRoute.fetchRemoteContext(remote, logger: Logger(label: "test"))
             Issue.record("expected \(remote) to be refused")
         } catch let abort as Abort {
             #expect(abort.status == .badRequest)
+        } catch {
+            Issue.record("expected an Abort, got \(error)")
+        }
+    }
+
+    // MARK: - Git repositories (issue #680)
+
+    @Test func aGitRepositoryIsRecognisedWithItsRefAndDirectory() {
+        #expect(GitBuildContext(remote: "https://github.com/org/repo.git") == GitBuildContext(remote: "https://github.com/org/repo.git#"))
+        let full = GitBuildContext(remote: "https://github.com/org/repo.git#v1.2:docker/app")
+        #expect(full?.repository == "https://github.com/org/repo.git")
+        #expect(full?.ref == "v1.2")
+        #expect(full?.subdirectory == "docker/app")
+        #expect(GitBuildContext(remote: "git://host/repo#main")?.ref == "main")
+        #expect(GitBuildContext(remote: "git@github.com:org/repo.git#:sub")?.subdirectory == "sub")
+        #expect(GitBuildContext(remote: "git@github.com:org/repo.git#:sub")?.ref == nil)
+        #expect(GitBuildContext(remote: "github.com/org/repo")?.repository == "https://github.com/org/repo")
+    }
+
+    @Test(arguments: ["https://example.com/Dockerfile", "https://example.com/context.tar.gz", "http://127.0.0.1:8080/repo.github", "ftp://host/repo.git", ""])
+    func anythingElseIsNotAGitRepository(remote: String) {
+        #expect(GitBuildContext(remote: remote) == nil)
+    }
+
+    @Test func onlyTheOneRefIsFetchedAndNothingReadsAsAnOption() {
+        let commands = GitBuildContext(remote: "https://github.com/org/repo.git#main")!.commands(into: "/tmp/ctx")
+        #expect(commands[1] == ["-C", "/tmp/ctx", "fetch", "--quiet", "--depth", "1", "--", "https://github.com/org/repo.git", "main"])
+        #expect(GitBuildContext(remote: "https://github.com/org/repo.git")!.commands(into: "/tmp/ctx")[1].last == "HEAD")
+        #expect(GitBuildContext(remote: "https://github.com/org/repo.git#--upload-pack=evil")?.refusal != nil)
+        #expect(GitBuildContext(remote: "https://github.com/org/repo.git#main:../../etc")?.refusal != nil)
+        #expect(GitBuildContext(remote: "https://github.com/org/repo.git#main:/etc")?.refusal != nil)
+        #expect(GitBuildContext(remote: "https://github.com/org/repo.git#main:docker")?.refusal == nil)
+    }
+
+    @Test func aMissingGitIsSaidSo() async {
+        let context = GitBuildContext(remote: "https://github.com/org/repo.git")!
+        do {
+            _ = try await context.fetch(into: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), git: "/nonexistent/git")
+            Issue.record("expected the fetch to fail")
+        } catch let abort as Abort {
+            #expect(abort.reason.contains("needs git"))
         } catch {
             Issue.record("expected an Abort, got \(error)")
         }

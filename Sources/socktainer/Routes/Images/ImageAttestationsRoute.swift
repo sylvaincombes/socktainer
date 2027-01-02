@@ -135,3 +135,42 @@ extension ImageAttestationsRoute {
         return entry
     }
 }
+
+/// Brings the attestations of a pulled image into the store, as dockerd's pull does.
+///
+/// Apple container pulls the manifest of one platform and leaves the attestation manifest
+/// that goes with it (an index entry of platform `unknown/unknown`) in the registry. It is
+/// fetched here by its digest, under a reference that is removed at once: the image's own
+/// index names the manifest, so its content stays as long as the image does.
+enum PulledAttestations {
+    static let anyPlatform = Platform(arch: "unknown", os: "unknown")
+
+    /// `repository@digest` of the attestation manifest about `platform`'s image manifest; nil
+    /// when the image was published without one.
+    static func reference(of image: String, platform: Platform, manifests: [Descriptor]) -> String? {
+        guard let imageManifest = ImageAttestationsRoute.imageManifest(for: platform, in: manifests),
+            let attestation = manifests.first(where: {
+                $0.annotations?[ImageAttestationsRoute.referenceTypeAnnotation] == "attestation-manifest"
+                    && $0.annotations?[ImageAttestationsRoute.referenceDigestAnnotation] == imageManifest.digest
+            }),
+            let parsed = try? Reference.parse(image)
+        else { return nil }
+        return parsed.name + "@" + attestation.digest
+    }
+
+    /// Never fails the pull it follows: an image without its attestations is what was there
+    /// before. Nothing is fetched when the manifest is in the store already.
+    static func fetch(for image: ClientImage, reference: String, platform: Platform, scheme: RequestScheme, containerSystemConfig: ContainerSystemConfig, logger: Logger) async {
+        do {
+            guard let attestation = self.reference(of: reference, platform: platform, manifests: try await image.index().manifests),
+                let digest = attestation.split(separator: "@").last,
+                try await RemoteContentStoreClient().get(digest: String(digest)) == nil
+            else { return }
+            let fetched = try await ClientImage.pull(
+                reference: attestation, platform: anyPlatform, scheme: scheme, containerSystemConfig: containerSystemConfig, progressUpdate: nil)
+            try await ClientImage.delete(reference: fetched.reference)
+        } catch {
+            logger.debug("attestations of \(reference) not fetched: \(error)")
+        }
+    }
+}

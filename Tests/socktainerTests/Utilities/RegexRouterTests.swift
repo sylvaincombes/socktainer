@@ -120,11 +120,11 @@ import VaporTesting
                 ]
             }
 
-            // Test versioned URL - /v1.23/test-images/hello-world/inspect
-            try await app.testing().test(.GET, "/v1.23/test-images/hello-world/inspect") { res async throws in
+            // Test versioned URL - /v1.40/test-images/hello-world/inspect
+            try await app.testing().test(.GET, "/v1.40/test-images/hello-world/inspect") { res async throws in
                 #expect(res.status == .ok)
                 let response = try res.content.decode([String: String].self)
-                #expect(response["version"] == "1.23")
+                #expect(response["version"] == "1.40")
                 #expect(response["name"] == "hello-world")
             }
         }

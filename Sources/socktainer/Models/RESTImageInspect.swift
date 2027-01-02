@@ -149,8 +149,9 @@ struct ImageManifestSummary: Content {
         try container.encodeNullable(Available, forKey: .Available)
         try container.encodeNullable(Kind, forKey: .Kind)
         try container.encodeNullable(Size, forKey: .Size)
-        try container.encodeNullable(ImageData, forKey: .ImageData)
-        try container.encodeNullable(AttestationData, forKey: .AttestationData)
+        // One or the other, by kind; moby leaves the other key out.
+        try container.encodeIfPresent(ImageData, forKey: .ImageData)
+        try container.encodeIfPresent(AttestationData, forKey: .AttestationData)
     }
 }
 

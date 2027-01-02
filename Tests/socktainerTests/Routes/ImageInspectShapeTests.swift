@@ -89,4 +89,32 @@ struct ImageInspectShapeTests {
         #expect(ImageListFilter.withoutStoreNames(["com.apple.containerization.image.name": "x"]) == nil, "nothing left: no annotations")
         #expect(ImageListFilter.withoutStoreNames(nil) == nil)
     }
+
+    // MARK: - Manifests
+
+    private func manifestKeys(_ summary: ImageManifestSummary) throws -> Set<String> {
+        Set(try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(summary)) as? [String: Any]).keys)
+    }
+
+    @Test func aManifestCarriesTheDataOfItsKindOnly() throws {
+        let image = ImageManifestSummary(
+            ID: "sha256:a", Descriptor: nil, Available: true, Kind: "image", Size: .init(Total: 1, Content: 1),
+            ImageData: .init(Platform: nil, Containers: ["c1"], Size: .init(Unpacked: 0)), AttestationData: nil)
+        let attestation = ImageManifestSummary(
+            ID: "sha256:b", Descriptor: nil, Available: false, Kind: "attestation", Size: .init(Total: 1, Content: 0), ImageData: nil,
+            AttestationData: .init(For: "sha256:a"))
+        #expect(try manifestKeys(image).contains("ImageData"))
+        #expect(try !manifestKeys(image).contains("AttestationData"), "moby leaves the other kind's key out; it is not null")
+        #expect(try manifestKeys(attestation).contains("AttestationData"))
+        #expect(try !manifestKeys(attestation).contains("ImageData"))
+    }
+}
+
+struct ImagesLoadReplyTests {
+    /// The store reports a multi-platform image once per manifest: `docker load` printed
+    /// "Loaded image" nine times for one image.
+    @Test func eachLoadedImageIsReportedOnce() {
+        #expect(ImagesLoadRoute.distinct(["a:1", "a:1", "b:2", "a:1", "b:2"]) == ["a:1", "b:2"])
+        #expect(ImagesLoadRoute.distinct([]).isEmpty)
+    }
 }

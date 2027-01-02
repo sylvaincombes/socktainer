@@ -237,7 +237,8 @@ struct ScenariosTCK {
         try await TCK.cli("SCN-051", covers: CLITCK.execEndpoints, ["exec", name, "pkill", "sleep"])
         _ = try await TCK.eventually(seconds: 30) {
             let state = try await TCK.request(.GET, "/containers/\(name)/json")
-            return state["RestartCount"].int ?? 0 >= 1 && state["State"]["Running"].bool == true
+            // The status, not `Running`: dockerd says a container it is restarting is running.
+            return state["RestartCount"].int ?? 0 >= 1 && state["State"]["Status"].string == "running"
         }
         try await TCK.cli("SCN-052", covers: ["GET /containers/{id}/json"], ["inspect", "-f", "{{.State.Status}} {{.RestartCount}}", name]) { out, _ in
             out.hasPrefix("running ") && out != "running 0\n"

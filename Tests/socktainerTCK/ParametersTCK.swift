@@ -321,6 +321,19 @@ struct ParametersTCK {
             ) {
                 !$0.text.contains("errorDetail")
             }
+
+            // remote: a Git repository, at a ref and in one of its directories (a small public
+            // one, whose Dockerfile copies a static binary into an empty image).
+            try await TCK.check(
+                "PRM-106", .POST, "/build",
+                query: ["t": tag, "remote": "https://github.com/docker-library/hello-world.git#master:arm64v8"]
+            ) {
+                !$0.text.contains("errorDetail")
+            }
+            try await TCK.check(
+                "PRM-107", .POST, "/build", query: ["t": tag, "remote": "https://github.com/docker-library/hello-world.git#tck-no-such-ref"],
+                expect: 500
+            ) { $0["message"].string?.contains("tck-no-such-ref") == true }
         }
     }
 

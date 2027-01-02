@@ -23,6 +23,18 @@ struct ApiVersionTooNewTests {
         #expect(refusal(path) == nil)
     }
 
+    @Test(arguments: ["/v1.31/version", "/v1.9/containers/json", "/v0.1/_ping"])
+    func anOlderVersionThanTheMinimumIsRefused(path: String) {
+        let abort = RegexRoutingMiddleware.refusal(forPath: path, maximumVersion: "1.51", minimumVersion: "1.32")
+        #expect(abort?.status == .badRequest)
+        #expect(abort?.reason.contains("is too old. Minimum supported API version is 1.32") == true)
+    }
+
+    @Test(arguments: ["/v1.32/version", "/v1.40/containers/json", "/v1.51/_ping", "/version"])
+    func theMinimumAndAboveAreRouted(path: String) {
+        #expect(RegexRoutingMiddleware.refusal(forPath: path, maximumVersion: "1.51", minimumVersion: "1.32") == nil)
+    }
+
     @Test func minorVersionsCompareAsNumbers() {
         // 1.9 is older than 1.51, and 1.100 newer: not a string comparison.
         #expect(refusal("/v1.9/version") == nil)

@@ -674,6 +674,16 @@ struct ClientContainerService: ClientContainerProtocol {
         return configuration
     }
 
+    static func renamedConfiguration(_ original: ContainerConfiguration, to newId: String) -> ContainerConfiguration {
+        var configuration = original
+        configuration.id = newId
+        configuration.labels[DockerContainerID.idSeedLabel] = original.labels[DockerContainerID.idSeedLabel] ?? original.id
+        if let dnsNames = RequestedDNSNames(labels: original.labels) {
+            configuration.networks = dnsNames.attachments(original.networks, renamedTo: newId, labels: original.labels)
+        }
+        return configuration
+    }
+
     /// The mounts to rebuild `container` with, or nil to leave it as it is. One that ran is left
     /// alone: a rebuild would discard its rootfs. Files are staged only before the first start,
     /// so they are an earlier container's, or came while that start was under way.
@@ -1113,10 +1123,7 @@ struct ClientContainerService: ClientContainerProtocol {
             // Keep the Docker id: clients hold it across the rename (Compose starts by it).
             let hexId = DockerContainerID.hexId(for: container)
             let original = Self.pinningCreation(container)
-            var configuration = original
-            configuration.id = newId
-            configuration.labels[DockerContainerID.idSeedLabel] = original.labels[DockerContainerID.idSeedLabel] ?? oldId
-            let renamed = configuration
+            let renamed = Self.renamedConfiguration(original, to: newId)
 
             let kernel = try await ClientKernel.getDefaultKernel(for: .current)
             let options = await PreStartInjectionStore.shared.createOptions(containerId: oldId)

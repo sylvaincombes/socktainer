@@ -119,14 +119,22 @@ struct RegexRoutingMiddleware: Middleware {
     let regexRouter: RegexRouter
 
     /// The 400, with moby's wording, for a path prefixed with an API version above
-    /// `maximumVersion` (`/v9.99/…`); nil for a version this daemon serves, and for a path
-    /// with no version prefix.
-    static func refusal(forPath path: String, maximumVersion: String) -> Abort? {
+    /// `maximumVersion` (`/v9.99/…`) or below `minimumVersion`; nil for a version this daemon
+    /// serves, and for a path with no version prefix.
+    static func refusal(forPath path: String, maximumVersion: String, minimumVersion: String? = nil) -> Abort? {
         guard path.hasPrefix("/v"), let end = path.dropFirst(2).firstIndex(of: "/") ?? Optional(path.endIndex) else { return nil }
         let requested = String(path[path.index(path.startIndex, offsetBy: 2)..<end])
         guard let wanted = versionNumbers(requested), let maximum = versionNumbers(maximumVersion) else { return nil }
-        guard wanted.major > maximum.major || (wanted.major == maximum.major && wanted.minor > maximum.minor) else { return nil }
-        return Abort(.badRequest, reason: "client version \(requested) is too new. Maximum supported API version is \(maximumVersion)")
+        if wanted.major > maximum.major || (wanted.major == maximum.major && wanted.minor > maximum.minor) {
+            return Abort(.badRequest, reason: "client version \(requested) is too new. Maximum supported API version is \(maximumVersion)")
+        }
+        if let minimumVersion, let minimum = versionNumbers(minimumVersion),
+            wanted.major < minimum.major || (wanted.major == minimum.major && wanted.minor < minimum.minor)
+        {
+            return Abort(
+                .badRequest, reason: "client version \(requested) is too old. Minimum supported API version is \(minimumVersion), please upgrade your client to a newer version")
+        }
+        return nil
     }
 
     private static func versionNumbers(_ version: String) -> (major: Int, minor: Int)? {
@@ -139,8 +147,11 @@ struct RegexRoutingMiddleware: Middleware {
         let path = request.url.path
 
         // Before any routing, as moby's version middleware: a client pinned to an API newer
-        // than this one is told so, rather than served replies in a shape it does not expect.
-        if let refusal = Self.refusal(forPath: path, maximumVersion: getDockerEngineApiMaxVersion()) {
+        // or older than the ones served is told so, rather than served replies in a shape it
+        // does not expect.
+        if let refusal = Self.refusal(
+            forPath: path, maximumVersion: getDockerEngineApiMaxVersion(), minimumVersion: getDockerEngineApiMinVersion())
+        {
             return request.eventLoop.makeFailedFuture(refusal)
         }
 

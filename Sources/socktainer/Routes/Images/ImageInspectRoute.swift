@@ -167,8 +167,9 @@ extension ImageInspectRoute {
             var manifestSummaries: [ImageManifestSummary] = []
             let containerIDs =
                 containers
-                .filter { $0.configuration.image.reference == image.reference }
-                .map(\.id)
+                // By image, under any of its names, and with the ids Docker clients know.
+                .filter { $0.configuration.image.digest == image.digest }
+                .map { DockerContainerID.hexId(for: $0) }
 
             for descriptor in manifests {
                 let kind: String

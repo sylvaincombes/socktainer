@@ -75,4 +75,23 @@ struct ImageAttestationsTests {
             blob: { _ in nil })
         #expect(none.isEmpty, "an image pulled without its attestation manifest has none to report")
     }
+
+    // MARK: - Fetched at pull time
+
+    @Test func theAttestationToFetchIsThePulledPlatformsByDigest() {
+        let manifests = [arm, amd, attestation("sha256:att-arm", about: "sha256:arm"), attestation("sha256:att-amd", about: "sha256:amd")]
+        let arm64 = Platform(arch: "arm64", os: "linux")
+        #expect(PulledAttestations.reference(of: "docker.io/library/alpine:latest", platform: arm64, manifests: manifests) == "docker.io/library/alpine@sha256:att-arm")
+        #expect(
+            PulledAttestations.reference(of: "localhost:5000/team/app:v1", platform: Platform(arch: "amd64", os: "linux"), manifests: manifests)
+                == "localhost:5000/team/app@sha256:att-amd", "a registry port is not taken for a tag")
+    }
+
+    @Test func nothingToFetchForAnImagePublishedWithoutAttestations() {
+        #expect(PulledAttestations.reference(of: "docker.io/library/alpine:latest", platform: Platform(arch: "arm64", os: "linux"), manifests: [arm, amd]) == nil)
+        #expect(
+            PulledAttestations.reference(
+                of: "docker.io/library/alpine:latest", platform: Platform(arch: "arm64", os: "linux"), manifests: [arm, attestation("sha256:att-amd", about: "sha256:amd")])
+                == nil, "another platform's attestation is not this one's")
+    }
 }

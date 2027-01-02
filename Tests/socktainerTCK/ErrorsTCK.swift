@@ -59,6 +59,8 @@ struct ErrorsTCK {
             try await TCK.check("ERR-043", .POST, "/containers/{id}/resize", id, query: ["h": "tall", "w": "wide"], expect: 400, verify: message)
             try await TCK.check("ERR-044", .POST, "/containers/create", body: Data("{not json".utf8), expect: 400, verify: message)
             try await TCK.check("ERR-045", .GET, "/version", apiVersion: "9.99", expect: 400, verify: message)
+            // And one older than any engine serves (dockerd's own minimum is higher still).
+            try await TCK.check("ERR-090", .GET, "/version", apiVersion: "1.30", expect: 400) { $0["message"].string?.contains("is too old") == true }
         }
     }
 

@@ -167,13 +167,11 @@ extension BuildRoute {
         return totalBytesWritten
     }
 
-    /// Downloads the build context `remote` names. Only http(s): a Git repository, which Docker
-    /// also accepts there, is refused rather than fetched as a web page.
+    /// Downloads the build context `remote` names, over http(s). A Git repository is not
+    /// downloaded but fetched, by `GitBuildContext`, before this is reached.
     static func fetchRemoteContext(_ remote: String, logger: Logger) async throws -> Data {
-        guard let url = URL(string: remote), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil,
-            !url.path.hasSuffix(".git")
-        else {
-            throw Abort(.badRequest, reason: "unsupported remote build context \(remote): only an http(s) URL of a Dockerfile or a tar archive")
+        guard let url = URL(string: remote), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil else {
+            throw Abort(.badRequest, reason: "unsupported remote build context \(remote): only a Git repository or an http(s) URL of a Dockerfile or a tar archive")
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
@@ -206,6 +204,9 @@ extension BuildRoute {
             // Write the body data to a temporary tar file using streaming
             let tarPath = tempContextDir.appendingPathComponent("context.tar")
             let totalBytesWritten: Int
+            if let remote, !remote.isEmpty, let repository = GitBuildContext(remote: remote) {
+                return try await repository.fetch(into: tempContextDir.appendingPathComponent("context")).path
+            }
             if let remote, !remote.isEmpty {
                 let fetched = try await Self.fetchRemoteContext(remote, logger: req.logger)
                 if RemoteBuildContext.kind(of: fetched) == .dockerfile {

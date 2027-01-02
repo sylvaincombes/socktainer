@@ -83,10 +83,11 @@ extension ImagesLoadRoute {
                         let broadcaster = req.application.storage[EventBroadcasterKey.self]
                         let digestsByReference = broadcaster != nil ? await client.digestsByReference() : [:]
 
-                        for image in loadedImages {
+                        for image in ImagesLoadRoute.distinct(loadedImages) {
                             // One frame per image, the `stream` one moby ends a load with: the
-                            // Docker CLI prints it as it is.
-                            DockerProgressFrame.write(DockerProgressFrame.stream("Loaded image: \(image)\n"), to: writer)
+                            // Docker CLI prints it as it is. Under the name Docker shows it by.
+                            DockerProgressFrame.write(
+                                DockerProgressFrame.stream("Loaded image: \(ImageListFilter.familiarize(image))\n"), to: writer)
                             if let broadcaster {
                                 let actorId = digestsByReference[image] ?? image
                                 await broadcaster.broadcast(
@@ -107,5 +108,14 @@ extension ImagesLoadRoute {
 
             return response
         }
+    }
+}
+
+extension ImagesLoadRoute {
+    /// Each loaded reference once, in order: the store reports a multi-platform image once per
+    /// manifest, which printed the same line, and sent the same event, that many times.
+    static func distinct(_ references: [String]) -> [String] {
+        var seen = Set<String>()
+        return references.filter { seen.insert($0).inserted }
     }
 }

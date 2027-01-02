@@ -98,10 +98,21 @@ extension ImageListRoute {
                 var configLabels: [[String: String]] = []
                 var foundUsableManifest = false
 
+                let containersOfImage = includeManifests ? containers.filter { $0.configuration.image.digest == image.digest }.map { DockerContainerID.hexId(for: $0) } : []
                 for descriptor in manifests {
                     if let referenceType = descriptor.annotations?["vnd.docker.reference.type"],
                         referenceType == "attestation-manifest"
                     {
+                        // Listed for what it is about; its content is not counted in the sizes.
+                        if includeManifests {
+                            manifestSummaries.append(
+                                ImageManifestSummary(
+                                    ID: descriptor.digest,
+                                    Descriptor: makeOCIDescriptor(
+                                        from: descriptor, appSupportURL: appleContainerAppSupportUrl, parentDigest: image.descriptor.digest),
+                                    Available: false, Kind: "attestation", Size: .init(Total: descriptor.size, Content: 0), ImageData: nil,
+                                    AttestationData: .init(For: descriptor.annotations?["vnd.docker.reference.digest"] ?? "")))
+                        }
                         continue
                     }
 
@@ -155,7 +166,7 @@ extension ImageListRoute {
                                 Size: .init(Total: totalSize + unpackedSize, Content: contentSize),
                                 ImageData: .init(
                                     Platform: platformSummary,
-                                    Containers: [],
+                                    Containers: available ? containersOfImage : [],
                                     Size: .init(Unpacked: unpackedSize)
                                 ),
                                 AttestationData: nil
