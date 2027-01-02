@@ -84,6 +84,8 @@ actor PendingAttachStart {
         return token
     }
 
+    func attachesAwaitingLaunch(hexId: String) -> Int { launching[hexId]?.count ?? 0 }
+
     /// Releases the entry unless a stream adopts it in time. Called once the response is all that
     /// is left to do, so that a slow container lookup does not count.
     func limitAdoption(containerId: String, token: UUID) {

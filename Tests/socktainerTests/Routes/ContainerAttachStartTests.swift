@@ -42,12 +42,7 @@ struct ContainerAttachStartTests {
         let name = Self.uniqueName("ws-worker")
         let host = try ContainerHost(name: name)
         let broadcaster = EventBroadcaster()
-        try await withApp(configure: { _ in }) { app in
-            let router = app.regexRouter(with: app.logger)
-            app.setRegexRouter(router)
-            router.installMiddleware(on: app)
-            app.storage[EventBroadcasterKey.self] = broadcaster
-            try app.register(collection: ContainerAttachWSRoute(client: HostClient(host: host)))
+        try await Self.withAttachApp(client: HostClient(host: host), broadcaster: broadcaster) { app in
             try await app.server.start(address: .hostname("127.0.0.1", port: 0))
             let port = try #require(app.http.server.shared.localAddress?.port)
             let connected = app.eventLoopGroup.any().makePromise(of: WebSocket.self)
@@ -86,7 +81,7 @@ struct ContainerAttachStartTests {
         try #require(try await pollUntil(timeoutSeconds: 30) { await launch.reached })
 
         let attach = Task { try await Self.park(stopped, on: host) }
-        try await Task.sleep(nanoseconds: 200_000_000)
+        try #require(try await pollUntil(timeoutSeconds: 30) { await PendingAttachStart.shared.attachesAwaitingLaunch(hexId: host.hexId) == 1 })
         await launch.open()
         try await start.value
 
@@ -103,13 +98,79 @@ struct ContainerAttachStartTests {
         try #require(try await pollUntil(timeoutSeconds: 30) { await launch.reached })
 
         let attach = Task { try await Self.park(stopped, on: host) }
-        try await Task.sleep(nanoseconds: 200_000_000)
+        try #require(try await pollUntil(timeoutSeconds: 30) { await PendingAttachStart.shared.attachesAwaitingLaunch(hexId: host.hexId) == 1 })
         await launch.open()
         await #expect(throws: ClientContainerError.self) { try await start.value }
 
         let token = try await attach.value
         #expect(await PendingAttachStart.shared.parkedToken(containerId: stopped.id) == token)
         await PendingAttachStart.shared.release(hexId: host.hexId)
+    }
+
+    @Test("an attach keeps waiting when its container is renamed just before or after it parks", arguments: [0, 1])
+    func renamedWhileParking(lookupsBeforeRename: Int) async throws {
+        let host = try ContainerHost(name: Self.uniqueName("renamed-while-parking"))
+        let found = await host.container
+        let newName = Self.uniqueName("renamed")
+        if lookupsBeforeRename == 0 { await host.rename(to: newName) }
+        let client = LookupClient { lookup, reference in
+            if lookup == lookupsBeforeRename { await host.rename(to: newName) }
+            return await host.lookup(reference)
+        }
+
+        let token = try await ContainerAttachRoute.parkForStart(
+            container: found, pipes: try #require(StdioPipes.make(.all)), client: client)
+
+        #expect(await PendingAttachStart.shared.parkedToken(containerId: newName) == token)
+        await PendingAttachStart.shared.release(hexId: host.hexId)
+    }
+
+    @Test("an attach to a container that starts and is then replaced does not reach the new one")
+    func replacedAfterStart() async throws {
+        let name = Self.uniqueName("replaced-after-start")
+        let (old, new) = (try Self.snapshot(name, createdAt: 100), try Self.snapshot(name, createdAt: 200))
+        var started = old
+        started.status = .running
+        let client = LookupClient { [started] lookup, reference in
+            switch lookup {
+            case 1, 2: old
+            case 3: started
+            default: reference == name ? new : nil
+            }
+        }
+        let unblock = Task {
+            while true {
+                try await Task.sleep(nanoseconds: 500_000_000)
+                await PendingAttachStart.shared.release(hexId: DockerContainerID.hexId(for: new))
+            }
+        }
+        defer { unblock.cancel() }
+        try await Self.withAttachApp(client: client) { app in
+            try await app.testing().test(.POST, "/v1.51/containers/\(name)/attach?stream=1&stdout=1") { response async in
+                #expect(response.status == .notFound)
+            }
+        }
+    }
+
+    fileprivate static func snapshot(_ name: String, createdAt: Int) throws -> ContainerSnapshot {
+        try makeContainerSnapshot(
+            nativeId: name, networks: [], labels: [AppleContainerTimestampResolver.legacyCreationTimestampLabel: "\(createdAt)"],
+            status: .stopped)
+    }
+
+    private static func withAttachApp(
+        client: any ClientContainerProtocol, broadcaster: EventBroadcaster = EventBroadcaster(),
+        test: @escaping (Application) async throws -> Void
+    ) async throws {
+        try await withApp(configure: { _ in }) { app in
+            let router = app.regexRouter(with: app.logger)
+            app.setRegexRouter(router)
+            router.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = broadcaster
+            try app.register(collection: ContainerAttachRoute(client: client))
+            try app.register(collection: ContainerAttachWSRoute(client: client))
+            try await test(app)
+        }
     }
 
     private static func uniqueName(_ prefix: String) -> String { "\(prefix)-\(UUID().uuidString.lowercased())" }
@@ -143,12 +204,7 @@ struct ContainerAttachStartTests {
         }
         defer { unblock.cancel() }
         var output = ""
-        try await withApp(configure: { _ in }) { app in
-            let router = app.regexRouter(with: app.logger)
-            app.setRegexRouter(router)
-            router.installMiddleware(on: app)
-            app.storage[EventBroadcasterKey.self] = broadcaster
-            try app.register(collection: ContainerAttachRoute(client: HostClient(host: host)))
+        try await withAttachApp(client: HostClient(host: host), broadcaster: broadcaster) { app in
             try await app.testing().test(.POST, "/v1.51/containers/\(name)/attach?stream=1&stdout=1&stdin=\(stdin)") { response async in
                 output = response.body.string
             }
@@ -184,8 +240,7 @@ private actor ContainerHost {
     nonisolated let hexId: String
 
     init(name: String) throws {
-        container = try makeContainerSnapshot(
-            nativeId: name, networks: [], labels: [AppleContainerTimestampResolver.legacyCreationTimestampLabel: "100"], status: .stopped)
+        container = try ContainerAttachStartTests.snapshot(name, createdAt: 100)
         hexId = DockerContainerID.hexId(for: container)
     }
 
@@ -244,6 +299,29 @@ private struct HostClient: ClientContainerProtocol {
     func getContainer(id: String) async throws -> ContainerSnapshot? { await host.lookup(id) }
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [] }
     func enforceContainerRunning(container: ContainerSnapshot) throws {}
+    func start(id: String, detachKeys: String?) async throws {}
+    func stop(id: String, signal: String?, timeout: Int?) async throws {}
+    func restart(id: String, signal: String?, timeout: Int?) async throws {}
+    func kill(id: String, signal: String?) async throws {}
+    func delete(id: String) async throws {}
+    func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait { RESTContainerWait(statusCode: 0) }
+    func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) { ([], 0) }
+}
+
+/// Answers each lookup with `answer`, given its number, from 1, and the reference.
+private actor LookupClient: ClientContainerProtocol {
+    private let answer: @Sendable (Int, String) async -> ContainerSnapshot?
+    private var lookups = 0
+
+    init(answer: @escaping @Sendable (Int, String) async -> ContainerSnapshot?) { self.answer = answer }
+
+    func getContainer(id: String) async throws -> ContainerSnapshot? {
+        lookups += 1
+        return await answer(lookups, id)
+    }
+
+    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [] }
+    nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {}
     func stop(id: String, signal: String?, timeout: Int?) async throws {}
     func restart(id: String, signal: String?, timeout: Int?) async throws {}

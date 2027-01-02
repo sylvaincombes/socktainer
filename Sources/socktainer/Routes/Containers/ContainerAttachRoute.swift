@@ -118,8 +118,9 @@ extension ContainerAttachRoute {
         return prepared
     }
 
-    private static func handleAttachRequest(req: Request, client: ClientContainerProtocol) async throws -> Response {
-        guard let id = req.parameters.get("id") else {
+    /// `hexId`: the container to attach to, when the name in the request may be another one's by now.
+    private static func handleAttachRequest(req: Request, client: ClientContainerProtocol, hexId: String? = nil) async throws -> Response {
+        guard let id = hexId ?? req.parameters.get("id") else {
             throw Abort(.badRequest, reason: "Missing container ID")
         }
 
@@ -177,7 +178,7 @@ extension ContainerAttachRoute {
                         hasConnectionUpgrade: hasConnectionUpgrade
                     )
                 } catch is ContainerStartedMeanwhile {
-                    return try await handleAttachRequest(req: req, client: client)
+                    return try await handleAttachRequest(req: req, client: client, hexId: DockerContainerID.hexId(for: container))
                 }
             }
             // stdin=true (docker run -it): full bidirectional pipe approach via TCP upgrade.
@@ -328,7 +329,11 @@ extension ContainerAttachRoute {
         }
         do {
             // Once parked: a removal or a start from here on finds the attach.
-            let current = try await requireExists(container, hexId: hexId, client: client)
+            var current = try await currentSnapshot(of: container, hexId: hexId, client: client)
+            if current.id != container.id {
+                await registry.renamed(hexId: hexId, to: current.id)
+                current = try await currentSnapshot(of: current, hexId: hexId, client: client)
+            }
             guard current.status == .stopped else { throw ContainerStartedMeanwhile(container: current) }
         } catch {
             if await registry.cancel(containerId: container.id, token: token) { pipes.closeAll() }
@@ -358,14 +363,23 @@ extension ContainerAttachRoute {
         var reason: String { "Container is in \(container.status) state and cannot be attached to" }
     }
 
-    @discardableResult
-    private static func requireExists(
-        _ container: ContainerSnapshot, hexId: String, client: ClientContainerProtocol
-    ) async throws -> ContainerSnapshot {
-        guard let current = try await client.getContainer(hexId: hexId, nativeId: container.id) else {
+    private static func requireExists(_ container: ContainerSnapshot, hexId: String, client: ClientContainerProtocol) async throws {
+        guard try await client.getContainer(hexId: hexId, nativeId: container.id) != nil else {
             throw Abort(.notFound, reason: "No such container: \(container.id)")
         }
-        return current
+    }
+
+    /// The container as it is now, also when it was renamed since.
+    private static func currentSnapshot(
+        of container: ContainerSnapshot, hexId: String, client: ClientContainerProtocol
+    ) async throws -> ContainerSnapshot {
+        if let current = try await client.getContainer(hexId: hexId, nativeId: container.id) { return current }
+        // Docker phrasing ("No such container: <id>") is load-bearing — see the
+        // matching comment in ContainerInspectRoute.
+        guard let renamed = try await client.getContainer(id: hexId), DockerContainerID.hexId(for: renamed) == hexId else {
+            throw Abort(.notFound, reason: "No such container: \(container.id)")
+        }
+        return renamed
     }
 
     /// Returns once a write to `writer` fails, which is how a streaming body learns that its
@@ -522,11 +536,7 @@ extension ContainerAttachRoute {
         let upgradeHeader = req.headers.first(name: "Upgrade")?.lowercased()
         let shouldUpgrade = connectionHeader?.contains("upgrade") == true && upgradeHeader == "tcp"
 
-        guard let currentContainer = try await client.getContainer(hexId: DockerContainerID.hexId(for: container), nativeId: container.id) else {
-            // Docker phrasing ("No such container: <id>") is load-bearing — see the
-            // matching comment in ContainerInspectRoute.
-            throw Abort(.notFound, reason: "No such container: \(container.id)")
-        }
+        let currentContainer = try await currentSnapshot(of: container, hexId: hexId, client: client)
 
         // NOTE: For true docker run -it behavior, we need to control the main process stdio,
         //       this means we need to bootstrap the container with our own pipes
