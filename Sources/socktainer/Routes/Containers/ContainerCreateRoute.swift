@@ -382,15 +382,22 @@ extension ContainerCreateRoute {
             let dropsSharedNames =
                 dnsMode == .appleDNS
                 && ContainerCreateRoute.dropsSharedComposeNames(labels: body.Labels ?? [:])
+            var replacedContainer: ContainerSnapshot?
+            if dnsMode == .appleDNS, let shortID = ComposeReplacement.replacedShortID(inName: id) {
+                replacedContainer = try? await client.getContainer(id: shortID)
+            }
+            let isReplacement = ComposeReplacement.isReplacement(name: id, of: replacedContainer)
+            let requestedHostname = body.Hostname.flatMap { $0.isEmpty ? nil : $0 }
             // Alias warnings, returned with the create response.
             var createWarnings: [String] = []
 
             let attachmentOptions: (String, [String]) -> AttachmentOptions = { networkName, aliases in
                 ContainerCreateRoute.attachmentOptions(
                     dnsMode: dnsMode, dnsDomain: dnsDomain, id: id, hostname: hostname,
-                    requestedHostname: body.Hostname.flatMap { $0.isEmpty ? nil : $0 },
+                    requestedHostname: requestedHostname,
                     network: networkName, aliases: aliases,
                     labels: body.Labels ?? [:],
+                    isReplacement: isReplacement,
                     warn: { message in
                         createWarnings.append(message)
                         req.logger.warning("\(message)")
@@ -508,6 +515,10 @@ extension ContainerCreateRoute {
             if let networkNames = NetworkScopedDNSNames.labelValue(endpointsConfig: body.NetworkingConfig?.EndpointsConfig) {
                 containerLabels[NetworkScopedDNSNames.label] = networkNames
             }
+            containerLabels[RequestedDNSNames.label] =
+                RequestedDNSNames(
+                    dnsMode: dnsMode, dnsDomain: dnsDomain, hostname: requestedHostname, networks: requestedNetworks
+                )?.labelValue
 
             // Ensure a DNS forwarder container for any named (non-default) network.
             // This covers both Docker Compose (EndpointsConfig.Aliases) and plain
@@ -947,7 +958,8 @@ extension ContainerCreateRoute {
     /// Per-attachment options for one network: in `apple-dns` mode a non-reserved network
     /// gets the FQDN of the requested hostname — the container name when none was
     /// requested — plus the qualified aliases (none for a non-primary Compose replica,
-    /// see `dropsSharedComposeNames`); else the plain hostname and no aliases.
+    /// see `dropsSharedComposeNames`, nor for a replacement until it is renamed, see
+    /// `ComposeReplacement`); else the plain hostname and no aliases.
     static func attachmentOptions(
         dnsMode: DNSMode,
         dnsDomain: String?,
@@ -957,6 +969,7 @@ extension ContainerCreateRoute {
         network: String,
         aliases: [String],
         labels: [String: String] = [:],
+        isReplacement: Bool = false,
         warn: (String) -> Void = { _ in }
     ) -> AttachmentOptions {
         guard dnsMode == .appleDNS, let dnsDomain,
@@ -964,7 +977,7 @@ extension ContainerCreateRoute {
         else {
             return AttachmentOptions(hostname: hostname)
         }
-        guard !dropsSharedComposeNames(labels: labels) else {
+        guard !isReplacement, !dropsSharedComposeNames(labels: labels) else {
             return AttachmentOptions(
                 hostname: NetworkAliasDNS.qualify(id, network: network, dnsDomain: dnsDomain))
         }
