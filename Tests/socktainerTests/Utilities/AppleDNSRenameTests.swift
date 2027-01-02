@@ -156,3 +156,69 @@ struct AppleDNSRenameTests {
             RequestedDNSNames(dnsMode: .appleDNS, dnsDomain: "test", hostname: nil, networks: [(name: "default", aliases: [])]) == nil)
     }
 }
+
+@Suite("Names a Compose replacement needs that another container holds")
+struct ComposeReplacementTakenNamesTests {
+    private func snapshot(
+        id: String, hostname: String? = nil, aliases: [String], labels: [String: String] = [:], network: String = "shop_default"
+    ) throws -> ContainerSnapshot {
+        var snapshot = try makeContainerSnapshot(nativeId: id, networks: [], labels: labels)
+        snapshot.configuration.networks = [
+            attachment(id: id, hostname: hostname, network: network, aliases: aliases, labels: labels)
+        ]
+        return snapshot
+    }
+
+    private func takenNames(
+        replica: String = "1", hostname: String? = nil, aliases: [String] = [finalName, "db", "postgres"],
+        others: [ContainerSnapshot]
+    ) throws -> [String] {
+        let labels = composeLabels(replica: replica)
+        let name = "shop-db-\(replica)"
+        let old = try snapshot(id: name, hostname: hostname, aliases: [name, "db"], labels: labels)
+        let replacementName = "\(DockerContainerID.hexId(for: old).prefix(12))_\(name)"
+        let networks = [(name: "shop_default", aliases: aliases)]
+        let replacement = try createdConfiguration(
+            id: replacementName, hostname: hostname, networks: networks, labels: labels, isReplacement: true)
+        return ComposeReplacement.takenNames(
+            name: replacementName, replacing: old, dnsNames: try #require(RequestedDNSNames(labels: replacement.labels)),
+            attachments: replacement.networks, labels: labels, containers: [old] + others)
+    }
+
+    @Test("an alias another container holds is reported")
+    func aliasHeldByAnotherContainer() throws {
+        let analytics = try snapshot(id: "analytics", aliases: ["postgres"])
+        #expect(try takenNames(others: [analytics]) == ["postgres.shop_default.test"])
+    }
+
+    @Test("a hostname another container holds is reported")
+    func hostnameHeldByAnotherContainer() throws {
+        let analytics = try snapshot(id: "analytics", aliases: ["database"])
+        #expect(try takenNames(hostname: "database", others: [analytics]) == ["database.shop_default.test"])
+    }
+
+    @Test("names are compared the way Apple Container compares them")
+    func caseInsensitive() throws {
+        let analytics = try snapshot(id: "analytics", aliases: ["Postgres.shop_default.test."])
+        #expect(try takenNames(others: [analytics]) == ["postgres.shop_default.test"])
+    }
+
+    @Test("names held only by the container being replaced are free")
+    func namesOfTheReplacedContainer() throws {
+        #expect(try takenNames(aliases: [finalName, "db"], others: []).isEmpty)
+    }
+
+    @Test("the same alias on another network is free")
+    func aliasOnAnotherNetwork() throws {
+        let analytics = try snapshot(id: "analytics", aliases: ["postgres"], network: "analytics_default")
+        #expect(try takenNames(others: [analytics]).isEmpty)
+    }
+
+    @Test("a second replica needs only its own name, not the first one's")
+    func secondReplica() throws {
+        let first = try snapshot(id: finalName, aliases: [finalName, "db"], labels: composeLabels(replica: "1"))
+        #expect(try takenNames(replica: "2", aliases: ["shop-db-2", "db"], others: [first]).isEmpty)
+        let squatter = try snapshot(id: "analytics", aliases: ["shop-db-2"])
+        #expect(try takenNames(replica: "2", aliases: ["shop-db-2", "db"], others: [first, squatter]) == ["shop-db-2.shop_default.test"])
+    }
+}

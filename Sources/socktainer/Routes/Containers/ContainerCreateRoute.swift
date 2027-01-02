@@ -412,6 +412,17 @@ extension ContainerCreateRoute {
             containerConfiguration.networks = requestedNetworks.map { network in
                 AttachmentConfiguration(network: network.name, options: attachmentOptions(network.name, network.aliases))
             }
+            let requestedDNSNames = RequestedDNSNames(
+                dnsMode: dnsMode, dnsDomain: dnsDomain, hostname: requestedHostname, networks: requestedNetworks)
+            if isReplacement, let replacedContainer, let requestedDNSNames {
+                let takenNames = ComposeReplacement.takenNames(
+                    name: id, replacing: replacedContainer, dnsNames: requestedDNSNames,
+                    attachments: containerConfiguration.networks, labels: body.Labels ?? [:],
+                    containers: try await client.list(showAll: true, filters: [:]))
+                guard takenNames.isEmpty else {
+                    throw Abort(.conflict, reason: ComposeReplacement.takenNamesReason(takenNames))
+                }
+            }
             if requestedNetworks.isEmpty, let message = Self.ignoredHostnameWarning(requested: body.Hostname, id: id) {
                 createWarnings.append(message)
                 req.logger.warning("\(message)")
@@ -515,10 +526,7 @@ extension ContainerCreateRoute {
             if let networkNames = NetworkScopedDNSNames.labelValue(endpointsConfig: body.NetworkingConfig?.EndpointsConfig) {
                 containerLabels[NetworkScopedDNSNames.label] = networkNames
             }
-            containerLabels[RequestedDNSNames.label] =
-                RequestedDNSNames(
-                    dnsMode: dnsMode, dnsDomain: dnsDomain, hostname: requestedHostname, networks: requestedNetworks
-                )?.labelValue
+            containerLabels[RequestedDNSNames.label] = requestedDNSNames?.labelValue
 
             // Ensure a DNS forwarder container for any named (non-default) network.
             // This covers both Docker Compose (EndpointsConfig.Aliases) and plain
